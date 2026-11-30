@@ -611,8 +611,14 @@ body.keyboard #vim-mode:not([hidden]) {
 
 .files-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 0.5rem;
   margin-bottom: 0.6rem;
+}
+
+.files-toolbar-spacer {
+  flex: 1;
 }
 
 .files-new-btn {
@@ -633,7 +639,7 @@ body.keyboard #vim-mode:not([hidden]) {
 }
 
 .files-new-btn:hover {
-  background: #334155;
+  background: #475569;
 }
 
 .files-new-btn:focus-visible {

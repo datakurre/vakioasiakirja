@@ -201,6 +201,13 @@ export class FileManager {
     };
   }
 
+  getAllFiles(): DocumentFile[] {
+    return this.files.map((meta) => ({
+      ...meta,
+      content: this.getFileContent(meta.id),
+    }));
+  }
+
   setActiveFile(id: string): DocumentFile {
     this.flush();
     const meta = this.files.find((f) => f.id === id);

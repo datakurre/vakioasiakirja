@@ -30,6 +30,7 @@ import { createAutoscrollTracker } from "./autoscroll.ts";
 import { DownloadDialog } from "./download-dialog.ts";
 import { PdfMergeDialog } from "./pdf-merge-dialog.ts";
 import { resolveEffectiveLogo } from "./logo-resolver.ts";
+import { downloadAllMarkdownZip, importMarkdownOrZipFiles } from "./zip-export.ts";
 // The default seed document (generic Muistio template), kept so the bundle is self-contained.
 import seed from "./seed.md?raw";
 
@@ -52,6 +53,8 @@ export function initEditor() {
   const filesCloseEl = document.getElementById("files-close") as HTMLButtonElement;
   const filesNewEl = document.getElementById("files-new") as HTMLButtonElement;
   const filesMergePdfEl = document.getElementById("files-merge-pdf") as HTMLButtonElement | null;
+  const filesUploadMdEl = document.getElementById("files-upload-md") as HTMLButtonElement | null;
+  const filesDownloadZipEl = document.getElementById("files-download-zip") as HTMLButtonElement | null;
   const filesListEl = document.getElementById("files-list")!;
   const shareEl = document.getElementById("share") as HTMLButtonElement;
   const sharePanelEl = document.getElementById("share-panel")!;
@@ -1142,6 +1145,65 @@ export function initEditor() {
       fileManager.saveActiveContent(editor.state.doc.toString());
       closeFilesPanel();
       pdfMergeDialog?.open();
+    });
+    filesUploadMdEl?.addEventListener("click", () => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".md,.markdown,.txt,.zip,text/markdown,application/zip";
+      input.multiple = true;
+      input.style.display = "none";
+      input.addEventListener("change", async () => {
+        const selected = input.files ? Array.from(input.files) : [];
+        input.remove();
+        if (selected.length === 0) return;
+        try {
+          fileManager.flush();
+          fileManager.saveActiveContent(editor.state.doc.toString());
+          const { entries, skipped } = await importMarkdownOrZipFiles(selected);
+          if (entries.length === 0) {
+            toast("Valituista tiedostoista ei löytynyt Markdown-tiedostoja.", "warning");
+            return;
+          }
+          let lastCreated: ReturnType<typeof fileManager.createFile> | undefined;
+          for (const entry of entries) {
+            const uniqueName = fileManager.suggestFileName(entry.name);
+            lastCreated = fileManager.createFile(uniqueName, entry.content);
+          }
+          if (lastCreated) {
+            applyFileContentToEditor(lastCreated.content);
+          }
+          renderFilesList();
+          const msg = entries.length === 1
+            ? `Tiedosto "${lastCreated!.name}" tuotu onnistuneesti!`
+            : `Tuotu ${entries.length} asiakirjaa onnistuneesti!`;
+          toast(skipped > 0 ? `${msg} (${skipped} muuta tiedostoa ohitettiin.)` : msg, "success");
+        } catch (err) {
+          fail(err instanceof Error ? err.message : String(err));
+        }
+      });
+      document.body.appendChild(input);
+      input.click();
+    });
+    filesDownloadZipEl?.addEventListener("click", () => {
+      try {
+        fileManager.flush();
+        fileManager.saveActiveContent(editor.state.doc.toString());
+        const files = fileManager.listFiles().map((f) => ({
+          name: f.name,
+          content:
+            f.id === fileManager.getActiveFileId()
+              ? editor.state.doc.toString()
+              : fileManager.getFile(f.id)?.content ?? "",
+        }));
+        if (files.length === 0) {
+          toast("Ei ladattavia asiakirjoja.", "warning");
+          return;
+        }
+        downloadAllMarkdownZip(files);
+        toast(`Kaikki asiakirjat (${files.length} kpl) ladattu zip-pakettina.`, "success");
+      } catch (err) {
+        fail(err instanceof Error ? err.message : String(err));
+      }
     });
 
     document.addEventListener("keydown", (event) => {

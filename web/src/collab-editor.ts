@@ -20,6 +20,7 @@ import type { SelectionPayload } from "./share.ts";
 import { FileManager, type FileMeta, formatFileDate } from "./files.ts";
 import { createAutoscrollTracker } from "./autoscroll.ts";
 import { DownloadDialog } from "./download-dialog.ts";
+import { downloadAllMarkdownZip, importMarkdownOrZipFiles } from "./zip-export.ts";
 
 export const clearRemoteHighlight = StateEffect.define<void>();
 export const addRemoteHighlight = StateEffect.define<{ from: number; to: number }[]>();
@@ -1525,6 +1526,61 @@ export async function initCollabEditor(roomId: string, token: string) {
         const created = fileManager.createFile();
         toast(`Uusi tiedosto "${created.name}" luotu.`, "success");
         renderFilesList();
+      } catch (err) {
+        fail(err instanceof Error ? err.message : String(err));
+      }
+    });
+
+    const filesUploadMdEl = document.getElementById("files-upload-md") as HTMLButtonElement | null;
+    filesUploadMdEl?.addEventListener("click", () => {
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".md,.markdown,.txt,.zip,text/markdown,application/zip";
+      input.multiple = true;
+      input.style.display = "none";
+      input.addEventListener("change", async () => {
+        const selected = input.files ? Array.from(input.files) : [];
+        input.remove();
+        if (selected.length === 0) return;
+        try {
+          fileManager.flush();
+          const { entries, skipped } = await importMarkdownOrZipFiles(selected);
+          if (entries.length === 0) {
+            toast("Valituista tiedostoista ei löytynyt Markdown-tiedostoja.", "warning");
+            return;
+          }
+          let lastCreated: ReturnType<typeof fileManager.createFile> | undefined;
+          for (const entry of entries) {
+            const uniqueName = fileManager.suggestFileName(entry.name);
+            lastCreated = fileManager.createFile(uniqueName, entry.content);
+          }
+          renderFilesList();
+          const msg = entries.length === 1
+            ? `Tiedosto "${lastCreated!.name}" tuotu paikalliseksi tiedostoksi!`
+            : `Tuotu ${entries.length} asiakirjaa paikallisiksi tiedostoiksi!`;
+          toast(skipped > 0 ? `${msg} (${skipped} muuta tiedostoa ohitettiin.)` : msg, "success");
+        } catch (err) {
+          fail(err instanceof Error ? err.message : String(err));
+        }
+      });
+      document.body.appendChild(input);
+      input.click();
+    });
+
+    const filesDownloadZipEl = document.getElementById("files-download-zip") as HTMLButtonElement | null;
+    filesDownloadZipEl?.addEventListener("click", () => {
+      try {
+        fileManager.flush();
+        const files = fileManager.listFiles().map((f) => ({
+          name: f.name,
+          content: fileManager.getFile(f.id)?.content ?? "",
+        }));
+        if (files.length === 0) {
+          toast("Ei ladattavia asiakirjoja.", "warning");
+          return;
+        }
+        downloadAllMarkdownZip(files);
+        toast(`Kaikki paikalliset asiakirjat (${files.length} kpl) ladattu zip-pakettina.`, "success");
       } catch (err) {
         fail(err instanceof Error ? err.message : String(err));
       }

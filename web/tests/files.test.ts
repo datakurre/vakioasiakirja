@@ -312,3 +312,18 @@ test("FileManager: error inside lazy content provider does not corrupt flush sta
     "Palautunut sisältö"
   );
 });
+
+test("FileManager: getAllFiles returns all documents with full content", () => {
+  const storage = createMemoryStorage();
+  const fm = new FileManager({ storage, defaultSeed: "# Ensimmäinen" });
+  fm.createFile("toinen.md", "# Toinen");
+  fm.createFile("kolmas.md", "# Kolmas");
+
+  const all = fm.getAllFiles();
+  assert.equal(all.length, 3);
+  assert.equal(all[0].content, "# Ensimmäinen");
+  assert.equal(all[1].name, "toinen.md");
+  assert.equal(all[1].content, "# Toinen");
+  assert.equal(all[2].name, "kolmas.md");
+  assert.equal(all[2].content, "# Kolmas");
+});

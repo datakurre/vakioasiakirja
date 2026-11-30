@@ -58,6 +58,9 @@
       <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3v12M7 10l5 5 5-5M5 21h14" />
       </symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 15V3M7 8l5-5 5 5M5 21h14" />
+      </symbol>
       <symbol id="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M6 6l12 12M18 6L6 18" />
       </symbol>
@@ -183,6 +186,13 @@
         <button id="files-save-collab" type="button" class="files-new-btn files-save-collab-btn" hidden title="Tallenna huone paikalliseksi tiedostoksi">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download" /></svg>
           <span>Tallenna huone</span>
+        </button>
+        <div class="files-toolbar-spacer"></div>
+        <button id="files-upload-md" type="button" class="iconbtn" title="Tuo Markdown- tai zip-tiedostoja" aria-label="Tuo Markdown- tai zip-tiedostoja">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-upload" /></svg>
+        </button>
+        <button id="files-download-zip" type="button" class="iconbtn" title="Lataa kaikki asiakirjat zip-pakettina" aria-label="Lataa kaikki asiakirjat zip-pakettina">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download" /></svg>
         </button>
       </div>
       <ul id="files-list" class="files-list" role="list"></ul>
