@@ -1,8 +1,14 @@
 import { zipSync, unzipSync, strToU8, strFromU8 } from "fflate";
-import MarkdownIt from "markdown-it";
-// @ts-ignore markdown-it-deflist typing
-import markdownItDeflist from "markdown-it-deflist";
-import yaml from "js-yaml";
+import {
+  evaluateDocument,
+  extractFrontmatterAndBody,
+  runsToPlainText,
+  type Block,
+  type EvaluatedDocument,
+  type InlineRun,
+} from "./export-model.ts";
+
+export { extractFrontmatterAndBody };
 
 export interface DocxExportOptions {
   title?: string;
@@ -10,8 +16,15 @@ export interface DocxExportOptions {
   date?: string;
 }
 
+export const DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+// Characters that are not allowed in XML 1.0 documents at all; a single one
+// makes Word reject the whole file, so drop them.
+const INVALID_XML_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g;
+
 function escapeXml(str: string): string {
   return str
+    .replace(INVALID_XML_CHARS, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -30,440 +43,464 @@ function parseXml(xml: string): Document {
   throw new Error("DOMParser is not available in the current environment.");
 }
 
-interface InlineFormat {
-  bold?: boolean;
-  italic?: boolean;
-  code?: boolean;
-  underline?: boolean;
-  strike?: boolean;
+// Numbering instances (numbering.xml). Bullets share one instance; every
+// ordered list gets its own instance so it restarts at 1, as in the PDF.
+const NUM_BULLET = 1;
+const NUM_ORDERED_DEFAULT = 2;
+const NUM_HEADINGS = 3;
+const FIRST_ORDERED_NUM = 10;
+
+// Indentation (twips) of list level k: 720, 1080, 1440, …
+const listIndent = (level: number) => 720 + 360 * level;
+
+/**
+ * Converts a W3CDTF/ISO or Finnish d.m.yyyy date into the W3CDTF form that
+ * docProps/core.xml requires (Word rejects the package on an invalid date).
+ */
+function toW3cdtf(value: unknown): string {
+  if (value instanceof Date && !isNaN(value.getTime())) return value.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const s = typeof value === "string" ? value.trim() : "";
+  const fi = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if (fi) {
+    const [, d, m, y] = fi;
+    // Midday UTC keeps the calendar day stable in every time zone on import.
+    return `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}T12:00:00Z`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) {
+    const d = new Date(/T/.test(s) ? s : `${s}T12:00:00Z`);
+    if (!isNaN(d.getTime())) return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
-interface InlineRun {
-  text: string;
-  format: InlineFormat;
+interface RenderContext {
+  /** Extra left indentation (twips) for blocks nested in lists/quotes. */
+  indent: number;
+  /** Current list nesting depth (Word numbering level). */
+  depth: number;
 }
 
-function renderRunsToXml(runs: InlineRun[]): string {
-  return runs
-    .map((r) => {
-      const prParts: string[] = [];
-      if (r.format.bold) prParts.push("<w:b/>");
-      if (r.format.italic) prParts.push("<w:i/>");
-      if (r.format.strike) prParts.push("<w:strike/>");
-      if (r.format.underline) prParts.push('<w:u w:val="single"/>');
-      if (r.format.code) {
-        prParts.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>');
-        prParts.push('<w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/>');
+class DocxWriter {
+  private orderedNums: Array<{ numId: number; ilvl: number }> = [];
+  private links: string[] = [];
+  readonly footnotesXml: string[] = [];
+  private doc: EvaluatedDocument;
+
+  constructor(doc: EvaluatedDocument) {
+    this.doc = doc;
+  }
+
+  get hyperlinks(): string[] {
+    return this.links;
+  }
+
+  get orderedNumbering(): Array<{ numId: number; ilvl: number }> {
+    return this.orderedNums;
+  }
+
+  runs(runs: InlineRun[], extra: { bold?: boolean; italic?: boolean } = {}): string {
+    let out = "";
+    for (const r of runs) {
+      if (r.format.footnote != null) {
+        out += this.footnoteReference(r.format.footnote);
+        continue;
       }
-      const rPr = prParts.length > 0 ? `<w:rPr>${prParts.join("")}</w:rPr>` : "";
-      const parts = r.text.split("\n");
-      const textXml = parts
-        .map((p, idx) => (idx > 0 ? "<w:br/>" : "") + (p ? `<w:t xml:space="preserve">${escapeXml(p)}</w:t>` : ""))
-        .join("");
-      return `<w:r>${rPr}${textXml}</w:r>`;
-    })
-    .join("");
-}
+      const run = this.run(r.text, { ...r.format, bold: r.format.bold || extra.bold, italic: r.format.italic || extra.italic });
+      const href = r.format.href;
+      if (href && !href.startsWith("#")) {
+        this.links.push(href);
+        out += `<w:hyperlink r:id="rIdLink${this.links.length}" w:history="1">${run}</w:hyperlink>`;
+      } else {
+        out += run;
+      }
+    }
+    return out;
+  }
 
-function parseInlineTokens(tokens: any[]): InlineRun[] {
-  const runs: InlineRun[] = [];
-  const format: InlineFormat = { bold: false, italic: false, code: false };
+  private run(
+    text: string,
+    f: { bold?: boolean; italic?: boolean; code?: boolean; strike?: boolean; href?: string },
+  ): string {
+    // CT_RPr children must appear in schema order or Word reports the file
+    // as corrupt: rStyle, rFonts, b, i, strike, …, u, shd.
+    const pr: string[] = [];
+    if (f.href && !f.href.startsWith("#")) pr.push('<w:rStyle w:val="Hyperlink"/>');
+    if (f.code) pr.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>');
+    if (f.bold) pr.push("<w:b/>");
+    if (f.italic) pr.push("<w:i/>");
+    if (f.strike) pr.push("<w:strike/>");
+    if (f.code) pr.push('<w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/>');
+    const rPr = pr.length ? `<w:rPr>${pr.join("")}</w:rPr>` : "";
+    const body = text
+      .split("\n")
+      .map((p, idx) => (idx > 0 ? "<w:br/>" : "") + (p ? `<w:t xml:space="preserve">${escapeXml(p)}</w:t>` : ""))
+      .join("");
+    return `<w:r>${rPr}${body}</w:r>`;
+  }
 
-  for (const token of tokens) {
-    switch (token.type) {
-      case "strong_open":
-        format.bold = true;
-        break;
-      case "strong_close":
-        format.bold = false;
-        break;
-      case "em_open":
-        format.italic = true;
-        break;
-      case "em_close":
-        format.italic = false;
-        break;
-      case "code_inline":
-        runs.push({
-          text: token.content,
-          format: { ...format, code: true },
-        });
-        break;
-      case "text":
-        if (token.content) {
-          runs.push({
-            text: token.content,
-            format: { ...format },
-          });
+  private footnoteReference(n: number): string {
+    const note = this.doc.footnotes.find((f) => f.number === n);
+    const ref = '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>';
+    const blocks = note?.blocks ?? [];
+    let body: string;
+    if (blocks[0]?.type === "paragraph") {
+      body =
+        `<w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>${ref}${this.run(" ", {})}${this.runs(blocks[0].runs)}</w:p>` +
+        blocks
+          .slice(1)
+          .map((b) => this.block(b, { indent: 0, depth: 0 }))
+          .join("");
+    } else {
+      body =
+        `<w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>${ref}</w:p>` +
+        blocks.map((b) => this.block(b, { indent: 0, depth: 0 })).join("");
+    }
+    this.footnotesXml.push(`<w:footnote w:id="${n}">${body}</w:footnote>`);
+    return `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="${n}"/></w:r>`;
+  }
+
+  private para(content: string, pPr: string[] = [], ctx?: RenderContext, styleId?: string): string {
+    // CT_PPr children in schema order: pStyle, keepNext, numPr, spacing, ind, jc.
+    const parts: string[] = [];
+    if (styleId) parts.push(`<w:pStyle w:val="${styleId}"/>`);
+    parts.push(...pPr);
+    if (ctx && ctx.indent > 0 && !pPr.some((p) => p.startsWith("<w:ind") || p.startsWith("<w:numPr"))) {
+      parts.push(`<w:ind w:left="${ctx.indent}"/>`);
+    }
+    const ppr = parts.length ? `<w:pPr>${parts.join("")}</w:pPr>` : "";
+    return `<w:p>${ppr}${content}</w:p>`;
+  }
+
+  blocks(blocks: Block[], ctx: RenderContext): string {
+    return blocks.map((b) => this.block(b, ctx)).join("\n");
+  }
+
+  block(b: Block, ctx: RenderContext): string {
+    switch (b.type) {
+      case "heading": {
+        const style = `Heading${Math.min(b.level, 3)}`;
+        const numPr =
+          b.number != null
+            ? [`<w:numPr><w:ilvl w:val="${Math.min(b.level - 1, 8)}"/><w:numId w:val="${NUM_HEADINGS}"/></w:numPr>`]
+            : [];
+        return this.para(this.runs(b.runs), numPr, undefined, style);
+      }
+      case "paragraph":
+        return this.para(this.runs(b.runs), [], ctx);
+      case "marginnote":
+        return this.para(this.runs(b.runs, { bold: true }), [], ctx, "Marginlabel");
+      case "list":
+        return this.list(b, ctx);
+      case "labeled": {
+        const label = `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(runsToPlainText(b.label))}: </w:t></w:r>`;
+        const [first, ...rest] = b.blocks;
+        if (first?.type === "paragraph") {
+          return [this.para(label + this.runs(first.runs), [], ctx), this.blocks(rest, ctx)].filter(Boolean).join("\n");
         }
-        break;
-      case "softbreak":
-        runs.push({
-          text: " ",
-          format: { ...format },
-        });
-        break;
-      case "hardbreak":
-        runs.push({
-          text: "\n",
-          format: { ...format },
-        });
-        break;
-      default:
-        if (token.content) {
-          runs.push({
-            text: token.content,
-            format: { ...format },
-          });
-        }
-        break;
+        return [this.para(label, [], ctx), this.blocks(b.blocks, ctx)].filter(Boolean).join("\n");
+      }
+      case "table":
+        return this.table(b);
+      case "figure":
+        return this.para(
+          this.run(`${b.label} `, {}) + this.runs(b.runs),
+          [],
+          ctx,
+          "Caption",
+        );
+      case "code":
+        return b.text
+          .split("\n")
+          .map((line) =>
+            this.para(this.run(line, { code: true }), ['<w:spacing w:before="40" w:after="40"/>'], ctx),
+          )
+          .join("\n");
+      case "blockquote":
+        return this.blocks(b.blocks, { ...ctx, indent: ctx.indent + 720 });
+      case "pagebreak":
+        return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+      case "handsignature":
+        return b.lines
+          .map((l) => this.para(this.run(l, {}), [], undefined, "Handsignature"))
+          .join("\n");
+      case "esignatures":
+        return [
+          this.para(this.run(b.sentence, {}), [], undefined, "Esignatures"),
+          ...b.signees.map((s) => this.para(this.run(s.email ? `${s.name}\n${s.email}` : s.name, {}), [], undefined, "Esignee")),
+        ].join("\n");
     }
   }
 
-  return runs;
+  private list(b: Extract<Block, { type: "list" }>, ctx: RenderContext): string {
+    const ilvl = Math.min(ctx.depth, 8);
+    let numId = NUM_BULLET;
+    if (b.ordered) {
+      numId = FIRST_ORDERED_NUM + this.orderedNums.length;
+      this.orderedNums.push({ numId, ilvl });
+    }
+    const style = b.ordered ? "ListNumber" : "ListBullet";
+    const numPr = `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr>`;
+    const inner: RenderContext = { indent: listIndent(ilvl), depth: ctx.depth + 1 };
+    const out: string[] = [];
+    for (const item of b.items) {
+      const [first, ...rest] = item.blocks;
+      if (first?.type === "paragraph") {
+        out.push(this.para(this.runs(first.runs), [numPr], undefined, style));
+        if (rest.length) out.push(this.blocks(rest, inner));
+      } else {
+        // Item starting with a nested block: keep its marker on its own line.
+        out.push(this.para("", [numPr], undefined, style));
+        out.push(this.blocks(item.blocks, inner));
+      }
+    }
+    return out.filter(Boolean).join("\n");
+  }
+
+  private table(b: Extract<Block, { type: "table" }>): string {
+    const cols = Math.max(b.aligns.length, b.header.length, ...b.rows.map((r) => r.cells.length), 1);
+    const margins =
+      '<w:tcMar><w:top w:w="120" w:type="dxa"/><w:left w:w="160" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:right w:w="160" w:type="dxa"/></w:tcMar>';
+    const rule = '<w:tcBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="888888"/></w:tcBorders>';
+    const cell = (runs: InlineRun[], col: number, header: boolean, ruleAbove: boolean) => {
+      const align = b.aligns[col];
+      const pPr: string[] = [];
+      if (align === "right" || align === "center") pPr.push(`<w:jc w:val="${align}"/>`);
+      return (
+        `<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/>${ruleAbove ? rule : ""}${margins}</w:tcPr>` +
+        this.para(this.runs(runs), pPr, undefined, header ? "TableHeader" : undefined) +
+        `</w:tc>`
+      );
+    };
+    const row = (cells: InlineRun[][], header: boolean, ruleAbove: boolean) => {
+      const filled = Array.from({ length: cols }, (_, c) => cells[c] ?? []);
+      const trPr = header ? "<w:trPr><w:tblHeader/></w:trPr>" : "";
+      return `<w:tr>${trPr}${filled.map((c, idx) => cell(c, idx, header, ruleAbove)).join("")}</w:tr>`;
+    };
+    const rows: string[] = [];
+    if (b.header.length) rows.push(row(b.header, true, false));
+    for (const r of b.rows) rows.push(row(r.cells, false, r.ruleBefore));
+
+    const caption = b.caption
+      ? this.para(this.run(`${b.caption.label} `, {}) + this.runs(b.caption.runs), ['<w:keepNext/>'], undefined, "Caption") + "\n"
+      : "";
+    return (
+      caption +
+      `<w:tbl>` +
+      `<w:tblPr>` +
+      `<w:tblW w:w="0" w:type="auto"/>` +
+      `<w:tblBorders>` +
+      `<w:top w:val="single" w:sz="6" w:space="0" w:color="888888"/>` +
+      `<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
+      `<w:bottom w:val="single" w:sz="6" w:space="0" w:color="888888"/>` +
+      `<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
+      `<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E5E5E5"/>` +
+      `<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
+      `</w:tblBorders>` +
+      `<w:tblLook w:val="0020" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>` +
+      `</w:tblPr>` +
+      // tblGrid is mandatory in CT_Tbl; Word refuses tables without it.
+      `<w:tblGrid>${'<w:gridCol w:w="2000"/>'.repeat(cols)}</w:tblGrid>` +
+      rows.join("") +
+      `</w:tbl>` +
+      // Two adjacent tables would merge in Word; keep a paragraph after each.
+      `\n<w:p/>`
+    );
+  }
+
+  header(): string {
+    const h = this.doc.header;
+    const out: string[] = [];
+    const metaLines: string[] = [];
+    if (h.doctype) metaLines.push(this.run(h.doctype, { bold: true }));
+    for (const v of [h.date, h.docid, h.confidentiality]) if (v) metaLines.push(this.run(v, {}));
+    if (metaLines.length) out.push(this.para(metaLines.join("<w:r><w:br/></w:r>"), [], undefined, "SfsMeta"));
+    for (const lines of [h.extrametadata, h.recipient]) {
+      if (lines.length) out.push(this.para(this.run(lines.join("\n"), {}), [], undefined, "SfsMeta"));
+    }
+    if (h.subject) out.push(this.para(this.run(h.subject, { bold: true }), [], undefined, "SfsMeta"));
+    if (h.title) out.push(this.para(this.run(h.title, {}), [], undefined, "Title"));
+    return out.join("\n");
+  }
+
+  endmatter(): string {
+    const out: string[] = [];
+    for (const e of this.doc.endmatter) {
+      out.push(
+        this.para(this.run(`${e.label}: `, { bold: true }) + this.run(e.lines.join("\n"), {}), [], undefined, "SfsEndmatter"),
+      );
+    }
+    const c = this.doc.contact;
+    if (c && (c.name || c.lines.length)) {
+      out.push(
+        this.para(
+          this.run(c.name, { bold: true }) + (c.lines.length ? this.run("\n" + c.lines.join("\n"), {}) : ""),
+          [],
+          undefined,
+          "SfsEndmatter",
+        ),
+      );
+    }
+    return out.join("\n");
+  }
 }
 
-/**
- * Extracts frontmatter YAML block and markdown body.
- */
-export function extractFrontmatterAndBody(source: string): {
-  frontmatterYaml: string;
-  meta: Record<string, unknown>;
-  body: string;
-} {
-  const m = source.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  if (!m) {
-    return { frontmatterYaml: "", meta: {}, body: source };
-  }
-  const frontmatterYaml = m[1].trim();
-  let meta: Record<string, unknown> = {};
-  try {
-    meta = (yaml.load(frontmatterYaml) ?? {}) as Record<string, unknown>;
-  } catch {
-    meta = {};
-  }
-  return { frontmatterYaml, meta, body: m[2] };
+function numberingXml(agenda: boolean, orderedNums: Array<{ numId: number; ilvl: number }>): string {
+  const levels = (fmt: (k: number) => { numFmt: string; text: string; font?: string }) =>
+    Array.from({ length: 9 }, (_, k) => {
+      const f = fmt(k);
+      return (
+        `    <w:lvl w:ilvl="${k}">\n` +
+        `      <w:start w:val="1"/>\n` +
+        `      <w:numFmt w:val="${f.numFmt}"/>\n` +
+        `      <w:lvlText w:val="${f.text}"/>\n` +
+        `      <w:lvlJc w:val="left"/>\n` +
+        `      <w:pPr><w:ind w:left="${listIndent(k)}" w:hanging="360"/></w:pPr>\n` +
+        (f.font ? `      <w:rPr><w:rFonts w:ascii="${f.font}" w:hAnsi="${f.font}" w:hint="default"/></w:rPr>\n` : "") +
+        `    </w:lvl>\n`
+      );
+    }).join("");
+  // Heading numbers as in the PDF: "1", "1.1", "1.1.1" (agenda: "1.", "1.1.", …).
+  const headingLevels = Array.from({ length: 9 }, (_, k) => {
+    const text = Array.from({ length: k + 1 }, (_, j) => `%${j + 1}`).join(".") + (agenda ? "." : "");
+    return (
+      `    <w:lvl w:ilvl="${k}">\n` +
+      `      <w:start w:val="1"/>\n` +
+      `      <w:numFmt w:val="decimal"/>\n` +
+      `      <w:suff w:val="space"/>\n` +
+      `      <w:lvlText w:val="${text}"/>\n` +
+      `      <w:lvlJc w:val="left"/>\n` +
+      `    </w:lvl>\n`
+    );
+  });
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+    `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
+    `  <w:abstractNum w:abstractNumId="1">\n` +
+    `    <w:multiLevelType w:val="hybridMultilevel"/>\n` +
+    // Finnish convention (and the PDF): en dash bullets at every level.
+    levels(() => ({ numFmt: "bullet", text: "–" })) +
+    `  </w:abstractNum>\n` +
+    `  <w:abstractNum w:abstractNumId="2">\n` +
+    `    <w:multiLevelType w:val="hybridMultilevel"/>\n` +
+    // Ordered lists show "N." at every nesting level (Typst enum default).
+    levels((k) => ({ numFmt: "decimal", text: `%${k + 1}.` })) +
+    `  </w:abstractNum>\n` +
+    `  <w:abstractNum w:abstractNumId="3">\n` +
+    `    <w:multiLevelType w:val="multilevel"/>\n` +
+    headingLevels.join("") +
+    `  </w:abstractNum>\n` +
+    `  <w:num w:numId="${NUM_BULLET}"><w:abstractNumId w:val="1"/></w:num>\n` +
+    `  <w:num w:numId="${NUM_ORDERED_DEFAULT}"><w:abstractNumId w:val="2"/></w:num>\n` +
+    `  <w:num w:numId="${NUM_HEADINGS}"><w:abstractNumId w:val="3"/></w:num>\n` +
+    orderedNums
+      .map(
+        (n) =>
+          `  <w:num w:numId="${n.numId}"><w:abstractNumId w:val="2"/>` +
+          `<w:lvlOverride w:ilvl="${n.ilvl}"><w:startOverride w:val="1"/></w:lvlOverride></w:num>\n`,
+      )
+      .join("") +
+    `</w:numbering>`
+  );
 }
 
+function paragraphStyle(id: string, name: string, pPr: string, rPr: string, extra = ""): string {
+  return (
+    `  <w:style w:type="paragraph" w:styleId="${id}">\n` +
+    `    <w:name w:val="${name}"/>\n` +
+    `    <w:basedOn w:val="Normal"/>\n` +
+    extra +
+    (pPr ? `    <w:pPr>${pPr}</w:pPr>\n` : "") +
+    (rPr ? `    <w:rPr>${rPr}</w:rPr>\n` : "") +
+    `  </w:style>\n`
+  );
+}
+
+const STYLES_XML =
+  `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
+  `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
+  `  <w:docDefaults>\n` +
+  `    <w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:lang w:val="fi-FI"/></w:rPr></w:rPrDefault>\n` +
+  `    <w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>\n` +
+  `  </w:docDefaults>\n` +
+  `  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">\n` +
+  `    <w:name w:val="Normal"/>\n` +
+  `    <w:qFormat/>\n` +
+  `  </w:style>\n` +
+  paragraphStyle("Title", "Title", '<w:spacing w:before="120" w:after="240"/>', '<w:b/><w:sz w:val="28"/>', `    <w:next w:val="Normal"/>\n    <w:qFormat/>\n`) +
+  paragraphStyle(
+    "Heading1",
+    "heading 1",
+    '<w:keepNext/><w:spacing w:before="360" w:after="120"/><w:outlineLvl w:val="0"/>',
+    '<w:b/><w:sz w:val="24"/><w:color w:val="111111"/>',
+    `    <w:next w:val="Normal"/>\n    <w:qFormat/>\n`,
+  ) +
+  paragraphStyle(
+    "Heading2",
+    "heading 2",
+    '<w:keepNext/><w:spacing w:before="240" w:after="80"/><w:outlineLvl w:val="1"/>',
+    '<w:b/><w:sz w:val="22"/><w:color w:val="222222"/>',
+    `    <w:next w:val="Normal"/>\n    <w:qFormat/>\n`,
+  ) +
+  paragraphStyle(
+    "Heading3",
+    "heading 3",
+    '<w:keepNext/><w:spacing w:before="160" w:after="60"/><w:outlineLvl w:val="2"/>',
+    '<w:b/><w:sz w:val="22"/><w:color w:val="333333"/>',
+    `    <w:next w:val="Normal"/>\n    <w:qFormat/>\n`,
+  ) +
+  paragraphStyle("ListBullet", "List Bullet", '<w:spacing w:after="60"/>', "", `    <w:qFormat/>\n`) +
+  paragraphStyle("ListNumber", "List Number", '<w:spacing w:after="60"/>', "", `    <w:qFormat/>\n`) +
+  paragraphStyle("Caption", "caption", '<w:spacing w:before="120" w:after="120"/>', "", `    <w:qFormat/>\n`) +
+  paragraphStyle("TableHeader", "Table Header", '<w:spacing w:after="0"/>', "<w:b/>") +
+  paragraphStyle("Handsignature", "Handsignature", '<w:spacing w:before="720" w:after="80"/>', "") +
+  paragraphStyle("Esignatures", "Esignatures", '<w:spacing w:before="240" w:after="80"/>', "") +
+  paragraphStyle("Esignee", "Esignee", '<w:spacing w:before="160" w:after="80"/>', "") +
+  paragraphStyle("Marginlabel", "Marginlabel", '<w:spacing w:before="120" w:after="80"/>', "<w:b/>") +
+  paragraphStyle("SfsMeta", "SFS Metadata", '<w:spacing w:after="120"/>', "") +
+  paragraphStyle("SfsEndmatter", "SFS End Matter", '<w:spacing w:before="240" w:after="120"/>', "") +
+  paragraphStyle("FootnoteText", "footnote text", '<w:spacing w:after="0"/>', '<w:sz w:val="18"/>') +
+  `  <w:style w:type="character" w:styleId="FootnoteReference">\n` +
+  `    <w:name w:val="footnote reference"/>\n` +
+  `    <w:rPr><w:vertAlign w:val="superscript"/></w:rPr>\n` +
+  `  </w:style>\n` +
+  `  <w:style w:type="character" w:styleId="Hyperlink">\n` +
+  `    <w:name w:val="Hyperlink"/>\n` +
+  `    <w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr>\n` +
+  `  </w:style>\n` +
+  `</w:styles>`;
+
 /**
- * Converts Markdown source (with or without frontmatter) into a docx binary buffer.
+ * Converts Markdown source (with or without frontmatter) into a docx binary
+ * buffer. The project's special syntax is evaluated (see export-model.ts).
  */
 export function exportToDocx(markdownSource: string, options?: DocxExportOptions): Uint8Array {
-  const { frontmatterYaml, meta, body } = extractFrontmatterAndBody(markdownSource);
+  const doc = evaluateDocument(markdownSource);
+  const { meta, frontmatterYaml } = doc;
 
   const title = String(options?.title || meta.title || meta.subject || "Asiakirja");
   const author = String(options?.author || meta.author || "");
-  const dateIso = options?.date || (typeof meta.date === "string" ? meta.date : new Date().toISOString());
+  const dateIso = toW3cdtf(options?.date || meta.date);
 
-  const md = new MarkdownIt({ html: true }).use(markdownItDeflist);
-  const tokens = md.parse(body, {});
-
-  const bodyXmlElements: string[] = [];
-
-  let i = 0;
-  let currentListType: "bullet" | "ordered" | null = null;
-  let listDepth = 0;
-
-  while (i < tokens.length) {
-    const token = tokens[i];
-
-    if (token.type === "heading_open") {
-      const level = parseInt(token.tag.replace(/^h/, ""), 10) || 1;
-      const style = level === 1 ? "Heading1" : level === 2 ? "Heading2" : "Heading3";
-      i++;
-      let headingRuns: InlineRun[] = [];
-      if (i < tokens.length && tokens[i].type === "inline") {
-        headingRuns = parseInlineTokens(tokens[i].children || []);
-        i++;
-      }
-      if (i < tokens.length && tokens[i].type === "heading_close") {
-        i++;
-      }
-      bodyXmlElements.push(
-        `<w:p><w:pPr><w:pStyle w:val="${style}"/></w:pPr>${renderRunsToXml(headingRuns)}</w:p>`,
-      );
-      continue;
-    }
-
-    if (token.type === "bullet_list_open") {
-      currentListType = "bullet";
-      listDepth++;
-      i++;
-      continue;
-    }
-
-    if (token.type === "bullet_list_close") {
-      listDepth = Math.max(0, listDepth - 1);
-      if (listDepth === 0) currentListType = null;
-      i++;
-      continue;
-    }
-
-    if (token.type === "ordered_list_open") {
-      currentListType = "ordered";
-      listDepth++;
-      i++;
-      continue;
-    }
-
-    if (token.type === "ordered_list_close") {
-      listDepth = Math.max(0, listDepth - 1);
-      if (listDepth === 0) currentListType = null;
-      i++;
-      continue;
-    }
-
-    if (token.type === "list_item_open") {
-      i++;
-      // Inside list item, there is typically paragraph_open, inline, paragraph_close
-      while (i < tokens.length && tokens[i].type !== "list_item_close") {
-        if (tokens[i].type === "paragraph_open") {
-          i++;
-          if (i < tokens.length && tokens[i].type === "inline") {
-            const runs = parseInlineTokens(tokens[i].children || []);
-            const numId = currentListType === "ordered" ? 2 : 1;
-            const style = currentListType === "ordered" ? "ListNumber" : "ListBullet";
-            const ilvl = Math.max(0, listDepth - 1);
-            bodyXmlElements.push(
-              `<w:p><w:pPr><w:pStyle w:val="${style}"/><w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr></w:pPr>${renderRunsToXml(runs)}</w:p>`,
-            );
-            i++;
-          }
-          if (i < tokens.length && tokens[i].type === "paragraph_close") {
-            i++;
-          }
-        } else {
-          i++;
-        }
-      }
-      if (i < tokens.length && tokens[i].type === "list_item_close") {
-        i++;
-      }
-      continue;
-    }
-
-    if (token.type === "dl_open") {
-      i++;
-      while (i < tokens.length && tokens[i].type !== "dl_close") {
-        let dtText = "";
-        let ddRuns: InlineRun[] = [];
-
-        if (tokens[i].type === "dt_open") {
-          i++;
-          if (i < tokens.length && tokens[i].type === "inline") {
-            dtText = tokens[i].content || "";
-            i++;
-          }
-          if (i < tokens.length && tokens[i].type === "dt_close") {
-            i++;
-          }
-        }
-
-        if (i < tokens.length && tokens[i].type === "dd_open") {
-          i++;
-          while (i < tokens.length && tokens[i].type !== "dd_close") {
-            if (tokens[i].type === "paragraph_open") {
-              i++;
-              if (i < tokens.length && tokens[i].type === "inline") {
-                ddRuns = parseInlineTokens(tokens[i].children || []);
-                i++;
-              }
-              if (i < tokens.length && tokens[i].type === "paragraph_close") {
-                i++;
-              }
-            } else if (tokens[i].type === "inline") {
-              ddRuns = parseInlineTokens(tokens[i].children || []);
-              i++;
-            } else {
-              i++;
-            }
-          }
-          if (i < tokens.length && tokens[i].type === "dd_close") {
-            i++;
-          }
-        }
-
-        const dtRun = `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(dtText)}: </w:t></w:r>`;
-        bodyXmlElements.push(`<w:p>${dtRun}${renderRunsToXml(ddRuns)}</w:p>`);
-      }
-      if (i < tokens.length && tokens[i].type === "dl_close") {
-        i++;
-      }
-      continue;
-    }
-
-    if (token.type === "table_open") {
-      i++;
-      const tableRowsXml: string[] = [];
-      let isHeader = false;
-
-      while (i < tokens.length && tokens[i].type !== "table_close") {
-        if (tokens[i].type === "thead_open") {
-          isHeader = true;
-          i++;
-          continue;
-        }
-        if (tokens[i].type === "thead_close") {
-          isHeader = false;
-          i++;
-          continue;
-        }
-        if (tokens[i].type === "tbody_open" || tokens[i].type === "tbody_close") {
-          i++;
-          continue;
-        }
-
-        if (tokens[i].type === "tr_open") {
-          i++;
-          const cellsXml: string[] = [];
-
-          while (i < tokens.length && tokens[i].type !== "tr_close") {
-            const cellToken = tokens[i];
-            if (cellToken.type === "th_open" || cellToken.type === "td_open") {
-              i++;
-              let cellRuns: InlineRun[] = [];
-              if (i < tokens.length && tokens[i].type === "inline") {
-                cellRuns = parseInlineTokens(tokens[i].children || []);
-                i++;
-              }
-              if (i < tokens.length && (tokens[i].type === "th_close" || tokens[i].type === "td_close")) {
-                i++;
-              }
-              cellsXml.push(
-                `<w:tc><w:tcPr><w:tcMar><w:top w:w="120" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/><w:left w:w="160" w:type="dxa"/><w:right w:w="160" w:type="dxa"/></w:tcMar></w:tcPr><w:p>${renderRunsToXml(cellRuns)}</w:p></w:tc>`,
-              );
-            } else {
-              i++;
-            }
-          }
-
-          if (i < tokens.length && tokens[i].type === "tr_close") {
-            i++;
-          }
-
-          const trPr = isHeader ? "<w:trPr><w:tblHeader/></w:trPr>" : "";
-          tableRowsXml.push(`<w:tr>${trPr}${cellsXml.join("")}</w:tr>`);
-          continue;
-        }
-
-        i++;
-      }
-
-      if (i < tokens.length && tokens[i].type === "table_close") {
-        i++;
-      }
-
-      bodyXmlElements.push(
-        `<w:tbl>` +
-          `<w:tblPr>` +
-          `<w:tblW w:w="0" w:type="auto"/>` +
-          `<w:tblBorders>` +
-          `<w:top w:val="single" w:sz="6" w:space="0" w:color="CCCCCC"/>` +
-          `<w:left w:val="none"/>` +
-          `<w:bottom w:val="single" w:sz="6" w:space="0" w:color="CCCCCC"/>` +
-          `<w:right w:val="none"/>` +
-          `<w:insideH w:val="single" w:sz="4" w:space="0" w:color="E5E5E5"/>` +
-          `<w:insideV w:val="none"/>` +
-          `</w:tblBorders>` +
-          `</w:tblPr>` +
-          tableRowsXml.join("") +
-          `</w:tbl>`,
-      );
-      continue;
-    }
-
-    if (token.type === "fence" || token.type === "code_block") {
-      const codeLines = (token.content || "").replace(/\r?\n$/, "").split("\n");
-      for (const line of codeLines) {
-        bodyXmlElements.push(
-          `<w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:shd w:val="clear" w:color="auto" w:fill="F4F4F4"/></w:rPr><w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`,
-        );
-      }
-      i++;
-      continue;
-    }
-
-    if (token.type === "paragraph_open") {
-      i++;
-      let runs: InlineRun[] = [];
-      let rawText = "";
-      if (i < tokens.length && tokens[i].type === "inline") {
-        rawText = tokens[i].content || "";
-        runs = parseInlineTokens(tokens[i].children || []);
-        i++;
-      }
-      if (i < tokens.length && tokens[i].type === "paragraph_close") {
-        i++;
-      }
-
-      const trimmed = rawText.trim();
-
-      // Check for forced page breaks (\newpage, \pagebreak, \clearpage, ::: pagebreak)
-      if (
-        trimmed === "\\newpage" ||
-        trimmed === "\\pagebreak" ||
-        trimmed === "\\clearpage" ||
-        trimmed === "::: pagebreak" ||
-        trimmed === "::: newpage" ||
-        trimmed === ":::pagebreak:::" ||
-        trimmed === ":::newpage:::"
-      ) {
-        bodyXmlElements.push("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
-        continue;
-      }
-
-      // Check for handsignature fenced divs (::: handsignature ... :::)
-      if (trimmed.startsWith("::: handsignature") || trimmed.startsWith(":::handsignature")) {
-        const sigLines = trimmed
-          .replace(/^:::+\s*handsignature\s*/i, "")
-          .replace(/\s*:::+$/, "")
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        for (const sigLine of sigLines) {
-          bodyXmlElements.push(
-            `<w:p><w:pPr><w:pStyle w:val="Handsignature"/><w:spacing w:before="240" w:after="80"/></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">${escapeXml(sigLine)}</w:t></w:r></w:p>`,
-          );
-        }
-        continue;
-      }
-
-      // Check for marginlabel fenced divs
-      if (trimmed.startsWith("::: marginlabel") || trimmed.startsWith(":::marginlabel")) {
-        const mlText = trimmed
-          .replace(/^:::+\s*marginlabel\s*/i, "")
-          .replace(/\s*:::+$/, "")
-          .trim();
-        bodyXmlElements.push(
-          `<w:p><w:pPr><w:pStyle w:val="Marginlabel"/><w:spacing w:before="120" w:after="80"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(mlText)}</w:t></w:r></w:p>`,
-        );
-        continue;
-      }
-
-      bodyXmlElements.push(`<w:p>${renderRunsToXml(runs)}</w:p>`);
-      continue;
-    }
-
-    i++;
-  }
-
+  const writer = new DocxWriter(doc);
+  const bodyParts = [writer.header(), writer.blocks(doc.blocks, { indent: 0, depth: 0 }), writer.endmatter()].filter(Boolean);
   // Word requires at least one paragraph
-  if (bodyXmlElements.length === 0) {
-    bodyXmlElements.push("<w:p/>");
-  }
+  if (bodyParts.length === 0) bodyParts.push("<w:p/>");
 
   const documentXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
     `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
     `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">\n` +
     `<w:body>\n` +
-    bodyXmlElements.join("\n") +
+    bodyParts.join("\n") +
     `\n<w:sectPr>` +
     `<w:pgSz w:w="11906" w:h="16838"/>` +
-    `<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>` +
+    `<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/>` +
     `</w:sectPr>\n` +
     `</w:body>\n` +
     `</w:document>`;
+
+  const hasFootnotes = writer.footnotesXml.length > 0;
 
   const contentTypesXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
@@ -473,6 +510,9 @@ export function exportToDocx(markdownSource: string, options?: DocxExportOptions
     `  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>\n` +
     `  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>\n` +
     `  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>\n` +
+    (hasFootnotes
+      ? `  <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>\n`
+      : "") +
     `  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>\n` +
     `  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>\n` +
     `</Types>`;
@@ -490,154 +530,25 @@ export function exportToDocx(markdownSource: string, options?: DocxExportOptions
     `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n` +
     `  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>\n` +
     `  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>\n` +
+    (hasFootnotes
+      ? `  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>\n`
+      : "") +
+    writer.hyperlinks
+      .map(
+        (href, idx) =>
+          `  <Relationship Id="rIdLink${idx + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${escapeXml(href)}" TargetMode="External"/>\n`,
+      )
+      .join("") +
     `</Relationships>`;
 
-  const numberingXml =
+  const footnotesXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
-    `<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:abstractNum w:abstractNumId="1">\n` +
-    `    <w:multiLevelType w:val="hybridMultilevel"/>\n` +
-    `    <w:lvl w:ilvl="0">\n` +
-    `      <w:start w:val="1"/>\n` +
-    `      <w:numFmt w:val="bullet"/>\n` +
-    `      <w:lvlText w:val="•"/>\n` +
-    `      <w:lvlJc w:val="left"/>\n` +
-    `      <w:pPr>\n` +
-    `        <w:ind w:left="720" w:hanging="360"/>\n` +
-    `      </w:pPr>\n` +
-    `      <w:rPr>\n` +
-    `        <w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:hint="default"/>\n` +
-    `      </w:rPr>\n` +
-    `    </w:lvl>\n` +
-    `  </w:abstractNum>\n` +
-    `  <w:abstractNum w:abstractNumId="2">\n` +
-    `    <w:multiLevelType w:val="hybridMultilevel"/>\n` +
-    `    <w:lvl w:ilvl="0">\n` +
-    `      <w:start w:val="1"/>\n` +
-    `      <w:numFmt w:val="decimal"/>\n` +
-    `      <w:lvlText w:val="%1."/>\n` +
-    `      <w:lvlJc w:val="left"/>\n` +
-    `      <w:pPr>\n` +
-    `        <w:ind w:left="720" w:hanging="360"/>\n` +
-    `      </w:pPr>\n` +
-    `    </w:lvl>\n` +
-    `  </w:abstractNum>\n` +
-    `  <w:num w:numId="1">\n` +
-    `    <w:abstractNumId w:val="1"/>\n` +
-    `  </w:num>\n` +
-    `  <w:num w:numId="2">\n` +
-    `    <w:abstractNumId w:val="2"/>\n` +
-    `  </w:num>\n` +
-    `</w:numbering>`;
-
-  const stylesXml =
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
-    `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n` +
-    `  <w:docDefaults>\n` +
-    `    <w:rPrDefault>\n` +
-    `      <w:rPr>\n` +
-    `        <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>\n` +
-    `        <w:sz w:val="22"/>\n` +
-    `        <w:lang w:val="fi-FI"/>\n` +
-    `      </w:rPr>\n` +
-    `    </w:rPrDefault>\n` +
-    `    <w:pPrDefault>\n` +
-    `      <w:pPr>\n` +
-    `        <w:spacing w:after="160" w:line="240" w:lineRule="auto"/>\n` +
-    `      </w:pPr>\n` +
-    `    </w:pPrDefault>\n` +
-    `  </w:docDefaults>\n` +
-    `  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">\n` +
-    `    <w:name w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Heading1">\n` +
-    `    <w:name w:val="heading 1"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:next w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:spacing w:before="360" w:after="120"/>\n` +
-    `    </w:pPr>\n` +
-    `    <w:rPr>\n` +
-    `      <w:b/>\n` +
-    `      <w:sz w:val="32"/>\n` +
-    `      <w:color w:val="111111"/>\n` +
-    `    </w:rPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Heading2">\n` +
-    `    <w:name w:val="heading 2"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:next w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:spacing w:before="240" w:after="80"/>\n` +
-    `    </w:pPr>\n` +
-    `    <w:rPr>\n` +
-    `      <w:b/>\n` +
-    `      <w:sz w:val="26"/>\n` +
-    `      <w:color w:val="222222"/>\n` +
-    `    </w:rPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Heading3">\n` +
-    `    <w:name w:val="heading 3"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:next w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:spacing w:before="160" w:after="60"/>\n` +
-    `    </w:pPr>\n` +
-    `    <w:rPr>\n` +
-    `      <w:b/>\n` +
-    `      <w:sz w:val="22"/>\n` +
-    `      <w:color w:val="333333"/>\n` +
-    `    </w:rPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="ListBullet">\n` +
-    `    <w:name w:val="List Bullet"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:numPr>\n` +
-    `        <w:ilvl w:val="0"/>\n` +
-    `        <w:numId w:val="1"/>\n` +
-    `      </w:numPr>\n` +
-    `      <w:spacing w:after="60"/>\n` +
-    `    </w:pPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="ListNumber">\n` +
-    `    <w:name w:val="List Number"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:qFormat/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:numPr>\n` +
-    `        <w:ilvl w:val="0"/>\n` +
-    `        <w:numId w:val="2"/>\n` +
-    `      </w:numPr>\n` +
-    `      <w:spacing w:after="60"/>\n` +
-    `    </w:pPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Handsignature">\n` +
-    `    <w:name w:val="Handsignature"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:spacing w:before="240" w:after="80"/>\n` +
-    `    </w:pPr>\n` +
-    `    <w:rPr>\n` +
-    `      <w:i/>\n` +
-    `    </w:rPr>\n` +
-    `  </w:style>\n` +
-    `  <w:style w:type="paragraph" w:styleId="Marginlabel">\n` +
-    `    <w:name w:val="Marginlabel"/>\n` +
-    `    <w:basedOn w:val="Normal"/>\n` +
-    `    <w:pPr>\n` +
-    `      <w:spacing w:before="120" w:after="80"/>\n` +
-    `    </w:pPr>\n` +
-    `    <w:rPr>\n` +
-    `      <w:b/>\n` +
-    `    </w:rPr>\n` +
-    `  </w:style>\n` +
-    `</w:styles>`;
+    `<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ` +
+    `xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">\n` +
+    `<w:footnote w:type="separator" w:id="-1"><w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>\n` +
+    `<w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>\n` +
+    writer.footnotesXml.join("\n") +
+    `\n</w:footnotes>`;
 
   const coreXml =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
@@ -648,8 +559,8 @@ export function exportToDocx(markdownSource: string, options?: DocxExportOptions
     `  <dc:title>${escapeXml(title)}</dc:title>\n` +
     `  <dc:creator>${escapeXml(author)}</dc:creator>\n` +
     `  <dc:description>${escapeXml(frontmatterYaml)}</dc:description>\n` +
-    `  <dcterms:created xsi:type="dcterms:W3CDTF">${escapeXml(dateIso)}</dcterms:created>\n` +
-    `  <dcterms:modified xsi:type="dcterms:W3CDTF">${escapeXml(dateIso)}</dcterms:modified>\n` +
+    `  <dcterms:created xsi:type="dcterms:W3CDTF">${dateIso}</dcterms:created>\n` +
+    `  <dcterms:modified xsi:type="dcterms:W3CDTF">${dateIso}</dcterms:modified>\n` +
     `</cp:coreProperties>`;
 
   const appXml =
@@ -658,19 +569,20 @@ export function exportToDocx(markdownSource: string, options?: DocxExportOptions
     `  <Application>SFS 2487:2024 Web Editor</Application>\n` +
     `</Properties>`;
 
-  const zip = zipSync({
+  const files: Record<string, Uint8Array> = {
     "[Content_Types].xml": strToU8(contentTypesXml),
     "_rels/.rels": strToU8(relsXml),
     "word/_rels/document.xml.rels": strToU8(documentRelsXml),
     "word/document.xml": strToU8(documentXml),
-    "word/numbering.xml": strToU8(numberingXml),
-    "word/styles.xml": strToU8(stylesXml),
+    "word/numbering.xml": strToU8(numberingXml(doc.agenda, writer.orderedNumbering)),
+    "word/styles.xml": strToU8(STYLES_XML),
     "docProps/core.xml": strToU8(coreXml),
     "docProps/app.xml": strToU8(appXml),
-  });
-
-  return zip;
+  };
+  if (hasFootnotes) files["word/footnotes.xml"] = strToU8(footnotesXml);
+  return zipSync(files);
 }
+
 
 interface ParsedParagraph {
   text: string;
@@ -679,6 +591,12 @@ interface ParsedParagraph {
   isList: "bullet" | "ordered" | null;
   isHandsignature: boolean;
   isMarginlabel: boolean;
+  /** Lower-cased paragraph style id. */
+  style: string;
+  /** The paragraph carries its own numbering (w:numPr). */
+  hasNumPr: boolean;
+  /** List nesting level (w:ilvl). */
+  ilvl: number;
 }
 
 function parseNumberingXml(numberingXml: string): Map<string, "bullet" | "ordered"> {
@@ -719,6 +637,8 @@ function parseNumberingXml(numberingXml: string): Map<string, "bullet" | "ordere
 function parseParagraphElement(
   p: Element,
   numberingMap?: Map<string, "bullet" | "ordered">,
+  footnoteTexts?: Map<string, string>,
+  linkTargets?: Map<string, string>,
 ): ParsedParagraph {
   // Check for page break
   const brElements = p.getElementsByTagNameNS("*", "br");
@@ -732,6 +652,9 @@ function parseParagraphElement(
         isList: null,
         isHandsignature: false,
         isMarginlabel: false,
+        style: "",
+        hasNumPr: false,
+        ilvl: 0,
       };
     }
   }
@@ -757,6 +680,8 @@ function parseParagraphElement(
   }
 
   const numPrEl = p.getElementsByTagNameNS("*", "numPr")[0];
+  const ilvlEl = numPrEl?.getElementsByTagNameNS("*", "ilvl")[0];
+  const ilvl = parseInt(ilvlEl?.getAttribute("w:val") || ilvlEl?.getAttribute("val") || "0", 10) || 0;
   if (numPrEl) {
     const numIdEl = numPrEl.getElementsByTagNameNS("*", "numId")[0];
     const numIdVal = numIdEl?.getAttribute("w:val") || numIdEl?.getAttribute("val") || "";
@@ -799,6 +724,10 @@ function parseParagraphElement(
         const rName = rEl.localName || rEl.nodeName.split(":").pop();
         if (rName === "t") {
           runText += rEl.textContent || "";
+        } else if (rName === "footnoteReference" && footnoteTexts) {
+          const id = rEl.getAttribute("w:id") || rEl.getAttribute("id") || "";
+          const note = footnoteTexts.get(id);
+          if (note) runText += `^[${note}]`;
         } else if (rName === "br") {
           const brType = rEl.getAttribute("w:type") || rEl.getAttribute("type");
           if (brType !== "page") {
@@ -837,7 +766,9 @@ function parseParagraphElement(
           linkText += tEls[t].textContent || "";
         }
       }
-      runsMd += linkText;
+      const rId = el.getAttribute("r:id") || el.getAttributeNS?.(RELS_NS, "id") || "";
+      const target = linkTargets?.get(rId);
+      runsMd += target && linkText ? `[${linkText}](${target})` : linkText;
     }
   }
 
@@ -848,7 +779,58 @@ function parseParagraphElement(
     isList,
     isHandsignature,
     isMarginlabel,
+    style: styleVal,
+    hasNumPr: Boolean(numPrEl),
+    ilvl,
   };
+}
+
+const RELS_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+/**
+ * Reads word/_rels/document.xml.rels into relationship id -> external target.
+ */
+function parseHyperlinkTargets(relsXml: string): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const doc = parseXml(relsXml);
+    const rels = doc.getElementsByTagNameNS("*", "Relationship");
+    for (let i = 0; i < rels.length; i++) {
+      const rel = rels[i];
+      if (!(rel.getAttribute("Type") || "").endsWith("/hyperlink")) continue;
+      map.set(rel.getAttribute("Id") || "", rel.getAttribute("Target") || "");
+    }
+  } catch {
+    // Ignore XML parsing errors
+  }
+  return map;
+}
+
+/**
+ * Reads word/footnotes.xml into footnote id -> inline Markdown text.
+ */
+function parseFootnotesXml(footnotesXml: string): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const doc = parseXml(footnotesXml);
+    const notes = doc.getElementsByTagNameNS("*", "footnote");
+    for (let i = 0; i < notes.length; i++) {
+      const note = notes[i];
+      const type = note.getAttribute("w:type") || note.getAttribute("type");
+      if (type === "separator" || type === "continuationSeparator") continue;
+      const id = note.getAttribute("w:id") || note.getAttribute("id") || "";
+      const paras = note.getElementsByTagNameNS("*", "p");
+      const texts: string[] = [];
+      for (let j = 0; j < paras.length; j++) {
+        const t = parseParagraphElement(paras[j]).text;
+        if (t) texts.push(t);
+      }
+      map.set(id, texts.join(" "));
+    }
+  } catch {
+    // Ignore XML parsing errors
+  }
+  return map;
 }
 
 function formatInline(str: string, wrapper: string): string {
@@ -964,6 +946,18 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
     ? parseNumberingXml(strFromU8(numberingXmlBytes))
     : new Map<string, "bullet" | "ordered">();
 
+  const footnotesXmlBytes = unzipped["word/footnotes.xml"];
+  const footnoteTexts = footnotesXmlBytes
+    ? parseFootnotesXml(strFromU8(footnotesXmlBytes))
+    : new Map<string, string>();
+
+  const docRelsBytes = unzipped["word/_rels/document.xml.rels"];
+  const linkTargets = docRelsBytes ? parseHyperlinkTargets(strFromU8(docRelsBytes)) : new Map<string, string>();
+
+  // A document exported by this editor keeps its front matter in core.xml;
+  // its title block, end matter and contact area are generated from it.
+  const isOwnExport = Boolean(frontmatterFromCore && frontmatterFromCore.includes("doctype:"));
+
   const bodyEl = doc.getElementsByTagNameNS("*", "body")[0];
   if (!bodyEl) {
     throw new Error("Ei kelvollinen Word (.docx) -tiedosto: body-elementti puuttuu.");
@@ -972,14 +966,29 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
   const bodyLines: string[] = [];
   const children = Array.from(bodyEl.childNodes);
 
-  let orderedCounter = 1;
+  // Ordered item counters per list level.
+  let orderedCounters: number[] = [];
+  let inList = false;
   let handsignatureBuffer: string[] = [];
+  let esigneeBuffer: string[] = [];
 
   const flushHandsignatures = () => {
     if (handsignatureBuffer.length > 0) {
       bodyLines.push(`::: handsignature\n${handsignatureBuffer.join("\n")}\n:::\n`);
       handsignatureBuffer = [];
     }
+    if (esigneeBuffer.length > 0) {
+      bodyLines.push(`::: esignatures\n${esigneeBuffer.join("\n")}\n:::\n`);
+      esigneeBuffer = [];
+    }
+  };
+
+  // A block after a list needs a blank line, or Markdown would read it as a
+  // lazy continuation of the last list item.
+  const endList = () => {
+    if (inList) bodyLines.push("");
+    inList = false;
+    orderedCounters = [];
   };
 
   for (const node of children) {
@@ -988,14 +997,57 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
     const localName = el.localName || el.nodeName.split(":").pop();
 
     if (localName === "p") {
-      const parsed = parseParagraphElement(el, numberingMap);
+      const parsed = parseParagraphElement(el, numberingMap, footnoteTexts, linkTargets);
+
+      // Generated from front matter (or a fixed sentence): not body content.
+      if (
+        parsed.style === "sfsmeta" ||
+        parsed.style === "sfsendmatter" ||
+        parsed.style === "esignatures" ||
+        (isOwnExport && parsed.style === "title")
+      ) {
+        continue;
+      }
+
+      if (parsed.style === "esignee") {
+        endList();
+        if (handsignatureBuffer.length) flushHandsignatures();
+        const [name, email] = parsed.text.split(/\\\r?\n/).map((s) => s.trim());
+        esigneeBuffer.push(email ? `- ${name} <${email}>` : `- ${name}`);
+        continue;
+      }
 
       if (parsed.isHandsignature) {
+        endList();
+        if (esigneeBuffer.length) flushHandsignatures();
         handsignatureBuffer.push(parsed.text);
         continue;
       } else {
         flushHandsignatures();
       }
+
+      if (parsed.isList && parsed.text && parsed.isHeading === 0) {
+        const level = parsed.ilvl;
+        const indent = "    ".repeat(level);
+        orderedCounters.length = level + 1;
+        if (parsed.isList === "bullet") {
+          orderedCounters[level] = 0;
+          bodyLines.push(`${indent}- ${parsed.text}`);
+        } else {
+          orderedCounters[level] = (orderedCounters[level] || 0) + 1;
+          bodyLines.push(`${indent}${orderedCounters[level]}. ${parsed.text}`);
+        }
+        inList = true;
+        continue;
+      }
+
+      if (!parsed.text) {
+        // Empty paragraph: acts as vertical space
+        endList();
+        continue;
+      }
+
+      endList();
 
       if (parsed.isMarginlabel) {
         bodyLines.push(`::: marginlabel\n${parsed.text}\n:::\n`);
@@ -1004,32 +1056,22 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
 
       if (parsed.isPageBreak) {
         bodyLines.push("\\newpage\n");
-        orderedCounter = 1;
-        continue;
-      }
-
-      if (!parsed.text) {
-        // Empty paragraph: acts as vertical space
-        orderedCounter = 1;
         continue;
       }
 
       if (parsed.isHeading > 0) {
         const prefix = "#".repeat(parsed.isHeading);
-        bodyLines.push(`${prefix} ${parsed.text}\n`);
-        orderedCounter = 1;
+        // Our exports number headings through Word numbering; a heading
+        // without it was a numberless {-} heading in the source.
+        const unnumbered = isOwnExport && !parsed.hasNumPr ? " {-}" : "";
+        bodyLines.push(`${prefix} ${parsed.text}${unnumbered}\n`);
         continue;
       }
 
-      if (parsed.isList === "bullet") {
-        bodyLines.push(`- ${parsed.text}`);
-        orderedCounter = 1;
-        continue;
-      }
-
-      if (parsed.isList === "ordered") {
-        bodyLines.push(`${orderedCounter}. ${parsed.text}`);
-        orderedCounter++;
+      // Table caption ("Taulukko N" + caption) back to the pandoc ": " form.
+      const caption = parsed.style === "caption" ? parsed.text.match(/^Taulukko\s+\d+\s+([\s\S]+)$/) : null;
+      if (caption) {
+        bodyLines.push(`: ${caption[1].trim()}\n`);
         continue;
       }
 
@@ -1044,19 +1086,17 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
           .filter(Boolean);
         const formattedDef = defLines.join("\\\n    ");
         bodyLines.push(`${term}\n:   ${formattedDef}\n`);
-        orderedCounter = 1;
         continue;
       }
 
       bodyLines.push(`${parsed.text}\n`);
-      orderedCounter = 1;
     } else if (localName === "tbl") {
       flushHandsignatures();
+      endList();
       const tblMd = parseTableElement(el);
       if (tblMd) {
         bodyLines.push(`${tblMd}\n`);
       }
-      orderedCounter = 1;
     }
   }
 
@@ -1065,7 +1105,7 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
   const bodyContent = bodyLines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 
   // If core.xml contained the original preserved YAML frontmatter, restore it losslessly!
-  if (frontmatterFromCore && frontmatterFromCore.includes("doctype:")) {
+  if (isOwnExport) {
     return `---\n${frontmatterFromCore}\n---\n\n${bodyContent}\n`;
   }
 
@@ -1092,9 +1132,7 @@ export function importFromDocx(docxBytes: Uint8Array | ArrayBuffer): string {
  * Client-side helper to trigger download of a generated docx file in the browser.
  */
 export function downloadDocxFile(docxBytes: Uint8Array, fileName: string): void {
-  const blob = new Blob([docxBytes as BlobPart], {
-    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  });
+  const blob = new Blob([docxBytes as BlobPart], { type: DOCX_MIME_TYPE });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

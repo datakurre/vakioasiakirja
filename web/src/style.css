@@ -1690,6 +1690,16 @@ dialog.download-dialog {
   color: #1e40af;
 }
 
+.badge-html {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+.badge-txt {
+  background: #dcfce7;
+  color: #166534;
+}
+
 .badge-md {
   background: #f1f5f9;
   color: #334155;

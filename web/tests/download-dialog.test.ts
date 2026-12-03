@@ -35,6 +35,8 @@ function createMockDialogElement() {
   createChildBtn("download-dialog-cancel");
   createChildBtn("download-format-pdf");
   createChildBtn("download-format-docx");
+  createChildBtn("download-format-html");
+  createChildBtn("download-format-txt");
   createChildBtn("download-format-md");
 
   const dialog = {
@@ -179,6 +181,58 @@ test("DownloadDialog: clicking Markdown format creates markdown blob and trigger
     (globalThis as any).document = prevDoc;
   }
 });
+
+for (const [format, ext, mime] of [
+  ["html", "html", "text/html;charset=utf-8"],
+  ["txt", "txt", "text/plain;charset=utf-8"],
+] as const) {
+  test(`DownloadDialog: clicking ${format.toUpperCase()} format exports evaluated ${ext} file and triggers toast`, () => {
+    const mockDialog = createMockDialogElement();
+    const toasts: string[] = [];
+    const blobs: Blob[] = [];
+    const anchors: Array<{ download?: string }> = [];
+
+    const prevURL = (globalThis as any).URL;
+    (globalThis as any).URL = {
+      createObjectURL: (blob: Blob) => {
+        blobs.push(blob);
+        return "blob:mock-url";
+      },
+      revokeObjectURL: () => {},
+    };
+    const prevDoc = (globalThis as any).document;
+    (globalThis as any).document = {
+      createElement: () => {
+        const a = { click: () => {}, setAttribute: () => {} };
+        anchors.push(a);
+        return a;
+      },
+      body: { appendChild: () => {}, removeChild: () => {} },
+    };
+
+    try {
+      const dialog = new DownloadDialog({
+        dialogEl: mockDialog as any,
+        getMarkdown: () => "---\ndoctype: Muistio\ntitle: Testi\n---\n\n# Otsikko {-}\n\n# Asia\n",
+        getFilenameBase: () => "muistio",
+        onDownloadPdf: () => {},
+        toast: (msg) => toasts.push(msg),
+      });
+
+      dialog.open();
+      mockDialog.getChild(`download-format-${format}`).click();
+
+      assert.equal(dialog.isOpen(), false);
+      assert.equal(toasts.length, 1);
+      assert.match(toasts[0], new RegExp(`muistio\\.${ext}`));
+      assert.equal(anchors[0].download, `muistio.${ext}`);
+      assert.equal(blobs[0].type, mime);
+    } finally {
+      (globalThis as any).document = prevDoc;
+      (globalThis as any).URL = prevURL;
+    }
+  });
+}
 
 test("DownloadDialog: close and cancel buttons close dialog", () => {
   const mockDialog = createMockDialogElement();

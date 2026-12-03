@@ -160,7 +160,7 @@
         <button id="share" type="button" class="iconbtn" hidden aria-pressed="false" title="Jaa asiakirja" aria-label="Jaa asiakirja">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-share" /></svg>
         </button>
-        <button id="download" type="button" class="iconbtn" disabled title="Lataa asiakirja (PDF, Word, Markdown) [Ctrl+Shift+S]" aria-label="Lataa asiakirja (PDF, Word, Markdown) [Ctrl+Shift+S]">
+        <button id="download" type="button" class="iconbtn" disabled title="Lataa asiakirja (PDF, Word, HTML, teksti, Markdown) [Ctrl+Shift+S]" aria-label="Lataa asiakirja (PDF, Word, HTML, teksti, Markdown) [Ctrl+Shift+S]">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download" /></svg>
         </button>
       </div>
@@ -312,6 +312,20 @@
               <div class="download-format-info">
                 <strong>Word-asiakirja (.docx)</strong>
                 <span>Muokattava Word-tekstinkäsittelytiedosto</span>
+              </div>
+            </button>
+            <button id="download-format-html" type="button" class="download-format-btn">
+              <span class="download-format-badge badge-html">HTML</span>
+              <div class="download-format-info">
+                <strong>Verkkosivu (.html)</strong>
+                <span>Selaimessa avattava asiakirja</span>
+              </div>
+            </button>
+            <button id="download-format-txt" type="button" class="download-format-btn">
+              <span class="download-format-badge badge-txt">TXT</span>
+              <div class="download-format-info">
+                <strong>Teksti (.txt)</strong>
+                <span>Muotoilematon teksti, numeroinnit valmiina</span>
               </div>
             </button>
             <button id="download-format-md" type="button" class="download-format-btn">

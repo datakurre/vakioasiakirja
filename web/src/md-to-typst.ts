@@ -110,7 +110,7 @@ function frontmatterToArgs(meta: Record<string, unknown>, opts: ConvertOptions):
   return args.join(",\n  ");
 }
 
-function parseFeatures(meta: Record<string, unknown>): Record<string, boolean> {
+export function parseFeatures(meta: Record<string, unknown>): Record<string, boolean> {
   const names = ["agenda", "toc", "endmatter-newpage", "runin", "gap"];
   for (const n of names) {
     if (meta[n] != null) {
@@ -214,6 +214,21 @@ function renderNote(tokens: Token[]): string {
   return (blockLevel ? blocks(tokens, { i: 0 }) : inlines(tokens)).trim();
 }
 
+// Pandoc heading attributes ({-}, {.unnumbered}, {#id}) at the end of a
+// heading. `{-}` / `{.unnumbered}` suppress the section number, like \section*
+// in the class; the attribute block itself is never printed.
+export const HEADING_ATTR_RE = /\s*\{[^}]*\}\s*$/;
+
+export function parseHeadingAttributes(content: string): { hasAttributes: boolean; unnumbered: boolean } {
+  const attr = content.match(/\s*\{([^}]*)\}\s*$/);
+  const tokensOf = attr ? attr[1].split(/\s+/).filter(Boolean) : [];
+  const hasAttributes = tokensOf.length > 0 && tokensOf.every((a) => /^[.#-]|=/.test(a));
+  return {
+    hasAttributes,
+    unnumbered: hasAttributes && (tokensOf.includes("-") || tokensOf.includes(".unnumbered")),
+  };
+}
+
 interface Cursor {
   i: number;
 }
@@ -233,16 +248,10 @@ function blocks(tokens: Token[], cur: Cursor, stop?: string): string {
         }
         const inline = tokens[cur.i + 1];
         let body = inlines(inline.children ?? []);
-        // Pandoc heading attributes ({-}, {.unnumbered}, {#id}) suppress the
-        // section number, like \section* in the class; strip the block and
-        // emit an unnumbered heading.
-        const attr = (inline.content ?? "").match(/\s*\{([^}]*)\}\s*$/);
-        const tokensOf = attr ? attr[1].split(/\s+/).filter(Boolean) : [];
-        const isAttrBlock = tokensOf.length > 0 && tokensOf.every((a) => /^[.#-]|=/.test(a));
-        if (isAttrBlock) {
-          body = body.replace(/\s*\{[^}]*\}\s*$/, "");
-          const unnumbered = tokensOf.includes("-") || tokensOf.includes(".unnumbered");
-          out += unnumbered
+        const attr = parseHeadingAttributes(inline.content ?? "");
+        if (attr.hasAttributes) {
+          body = body.replace(HEADING_ATTR_RE, "");
+          out += attr.unnumbered
             ? `#heading(level: ${level}, numbering: none)[${body}]\n\n`
             : "=".repeat(level) + " " + body + "\n\n";
         } else {
@@ -344,7 +353,7 @@ function nextBlockIsTable(tokens: Token[], j: number): boolean {
   return false;
 }
 
-function isDividerRow(rawTexts: string[]): boolean {
+export function isDividerRow(rawTexts: string[]): boolean {
   let hasSymbol = false;
   for (const text of rawTexts) {
     const s = text.replace(/\s+/g, "");
@@ -463,14 +472,14 @@ function definitionList(tokens: Token[], cur: Cursor): string {
 // markdown-it does not parse these, so pull them out of the source first and
 // convert each to the matching Typst helper, mirroring the Lua filter.
 
-interface Segment {
+export interface Segment {
   kind: "markdown" | "div";
   text: string;
   name?: string;
   label?: string;
 }
 
-function segmentDivs(body: string): Segment[] {
+export function segmentDivs(body: string): Segment[] {
   const lines = body.split("\n");
   const segs: Segment[] = [];
   let buf: string[] = [];

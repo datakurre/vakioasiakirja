@@ -259,3 +259,180 @@ Toinen Sukunimi, sihteeri
   assert.ok(imported.includes("Etunimi Sukunimi, puheenjohtaja"), "Must include first signature");
   assert.ok(imported.includes("Toinen Sukunimi, sihteeri"), "Must include second signature");
 });
+
+// ---- Regression tests for the evaluated docx export ----
+
+function docxParts(md: string): Record<string, string> {
+  const unzipped = unzipSync(exportToDocx(md));
+  const out: Record<string, string> = {};
+  for (const [name, bytes] of Object.entries(unzipped)) out[name] = strFromU8(bytes);
+  return out;
+}
+
+/** Paragraphs of document.xml as { style, numId, ilvl, text }. */
+function paragraphs(docXml: string) {
+  const doc = new jsdom.window.DOMParser().parseFromString(docXml, "application/xml");
+  return Array.from(doc.getElementsByTagNameNS("*", "body")[0].children)
+    .filter((el) => el.localName === "p")
+    .map((p) => {
+      const attr = (name: string) => p.getElementsByTagNameNS("*", name)[0]?.getAttribute("w:val") ?? null;
+      const text = Array.from(p.getElementsByTagNameNS("*", "t"))
+        .map((t) => t.textContent)
+        .join("");
+      return { style: attr("pStyle"), numId: attr("numId"), ilvl: attr("ilvl"), text };
+    });
+}
+
+const RICH = `---
+doctype: Pöytäkirja
+title: Hallituksen kokous
+date: 17.11.2026
+features: [agenda]
+attachments: [Talousraportti]
+---
+
+# Esityslista {-}
+
+# Kokouksen avaus
+
+Teksti[^1] ja [linkki](https://example.com) sekä ~~poisto~~ ja \`koodi\`.
+
+## Alakohta {#ali}
+
+3. Kolmas
+4. Neljäs
+   - sisä a
+   - sisä b
+5. Viides
+
+Väliteksti.
+
+1. Uusi lista
+   1. Sisäkkäinen
+
+# Talous
+
+: Talousluvut
+
+| Erä | Summa |
+|:----|------:|
+| Tulot | 100 |
+| --- | --- |
+| Yhteensä | 100 |
+
+::: {.marginlabel label="Päätös"}
+Hyväksyttiin.
+:::
+
+::: esignatures
+- Matti Meikäläinen <matti@example.com>
+:::
+
+[^1]: Alaviite.
+`;
+
+test("exportToDocx: every package part is well-formed XML", () => {
+  const parts = docxParts(RICH);
+  for (const [name, xml] of Object.entries(parts)) {
+    const doc = new jsdom.window.DOMParser().parseFromString(xml, "application/xml");
+    assert.equal(doc.getElementsByTagName("parsererror").length, 0, `${name} must be well-formed`);
+  }
+});
+
+test("exportToDocx: headings use Word numbering, {-} headings are numberless and attributes stripped", () => {
+  const parts = docxParts(RICH);
+  const ps = paragraphs(parts["word/document.xml"]);
+  const headings = ps.filter((p) => p.style?.startsWith("Heading"));
+  assert.deepEqual(
+    headings.map((h) => [h.style, h.text, h.numId, h.ilvl]),
+    [
+      ["Heading1", "Esityslista", null, null],
+      ["Heading1", "Kokouksen avaus", "3", "0"],
+      ["Heading2", "Alakohta", "3", "1"],
+      ["Heading1", "Talous", "3", "0"],
+    ],
+  );
+  // features: [agenda] -> "1.", "1.1."
+  assert.ok(parts["word/numbering.xml"].includes('<w:lvlText w:val="%1."/>'));
+  assert.ok(parts["word/numbering.xml"].includes('<w:lvlText w:val="%1.%2."/>'));
+  assert.ok(!parts["word/document.xml"].includes("{-}"));
+  assert.ok(!parts["word/document.xml"].includes("{#ali}"));
+});
+
+test("exportToDocx: each ordered list restarts at 1 and nested lists keep their level and type", () => {
+  const parts = docxParts(RICH);
+  const ps = paragraphs(parts["word/document.xml"]).filter((p) => p.style === "ListNumber" || p.style === "ListBullet");
+  assert.deepEqual(
+    ps.map((p) => [p.style, p.text, p.ilvl]),
+    [
+      ["ListNumber", "Kolmas", "0"],
+      ["ListNumber", "Neljäs", "0"],
+      ["ListBullet", "sisä a", "1"],
+      ["ListBullet", "sisä b", "1"],
+      ["ListNumber", "Viides", "0"],
+      ["ListNumber", "Uusi lista", "0"],
+      ["ListNumber", "Sisäkkäinen", "1"],
+    ],
+  );
+  const [first, , , , , second, nested] = ps;
+  assert.notEqual(first.numId, second.numId, "Separate lists must not continue each other's numbering");
+  assert.notEqual(second.numId, nested.numId);
+  const numbering = parts["word/numbering.xml"];
+  for (const p of [first, second, nested]) {
+    assert.match(
+      numbering,
+      new RegExp(`<w:num w:numId="${p.numId}"><w:abstractNumId w:val="2"/><w:lvlOverride w:ilvl="${p.ilvl}"><w:startOverride w:val="1"/>`),
+    );
+  }
+  assert.ok(numbering.includes('<w:lvlText w:val="–"/>'), "Bullets use the en dash like the PDF");
+});
+
+test("exportToDocx: evaluates fenced divs, captions, divider rows and footnotes", () => {
+  const parts = docxParts(RICH);
+  const docXml = parts["word/document.xml"];
+  const ps = paragraphs(docXml);
+  assert.ok(!docXml.includes(":::"), "Fenced div markers must not leak into the document");
+  assert.ok(ps.some((p) => p.text === "Päätös: Hyväksyttiin."), "marginlabel div with label");
+  assert.ok(ps.some((p) => p.style === "Esignee" && p.text === "Matti Meikäläinenmatti@example.com"));
+  assert.ok(ps.some((p) => p.style === "Caption" && p.text === "Taulukko 1 Talousluvut"));
+  assert.ok(!docXml.includes(": Talousluvut"));
+  assert.ok(!docXml.includes("<w:t xml:space=\"preserve\">---</w:t>"), "Divider row is not a data row");
+  assert.ok(docXml.includes("<w:tblGrid>"), "Tables carry the mandatory tblGrid");
+  assert.ok(docXml.includes('<w:jc w:val="right"/>'), "Column alignment is kept");
+  assert.ok(docXml.includes('<w:footnoteReference w:id="1"/>'));
+  assert.ok(parts["word/footnotes.xml"].includes("Alaviite."));
+  assert.ok(parts["[Content_Types].xml"].includes("/word/footnotes.xml"));
+  assert.ok(parts["word/_rels/document.xml.rels"].includes('Target="https://example.com" TargetMode="External"'));
+  assert.ok(docXml.includes("<w:strike/>"), "Strikethrough is kept");
+  assert.ok(ps.some((p) => p.style === "Title" && p.text === "Hallituksen kokous"), "Title block");
+  assert.ok(ps.some((p) => p.style === "SfsEndmatter" && p.text === "Liitteet: Talousraportti"), "End matter");
+});
+
+test("exportToDocx: run properties follow schema order and invalid XML characters are dropped", () => {
+  const parts = docxParts("**`lihava koodi`** ja ohjaus\u000cmerkki");
+  const docXml = parts["word/document.xml"];
+  assert.ok(docXml.includes("<w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\" w:cs=\"Consolas\"/><w:b/>"));
+  assert.ok(!docXml.includes("\u000c"));
+  assert.ok(docXml.includes("ohjausmerkki"));
+});
+
+test("exportToDocx: core.xml dates are valid W3CDTF", () => {
+  const core = docxParts(RICH)["docProps/core.xml"];
+  assert.ok(core.includes(">2026-11-17T12:00:00Z</dcterms:created>"), core);
+  const core2 = strFromU8(unzipSync(exportToDocx("# A", { date: "vapaa teksti" }))["docProps/core.xml"]);
+  assert.match(core2, /<dcterms:created xsi:type="dcterms:W3CDTF">\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z</);
+});
+
+test("exportToDocx & importFromDocx: round-trips numberless headings, nested lists, links, footnotes and e-signatures", () => {
+  const imported = importFromDocx(exportToDocx(RICH));
+  assert.ok(imported.includes("# Esityslista {-}\n"), imported);
+  assert.ok(imported.includes("# Kokouksen avaus\n"));
+  assert.ok(imported.includes("[linkki](https://example.com)"));
+  assert.ok(imported.includes("Teksti^[Alaviite.]"));
+  assert.ok(imported.includes("1. Kolmas\n2. Neljäs\n    - sisä a\n    - sisä b\n3. Viides\n\nVäliteksti."));
+  assert.ok(imported.includes("1. Uusi lista\n    1. Sisäkkäinen\n"));
+  assert.ok(imported.includes(": Talousluvut\n"));
+  assert.ok(imported.includes("::: esignatures\n- Matti Meikäläinen <matti@example.com>\n:::"));
+  assert.ok(!imported.includes("Hallituksen kokous\n\n# Esityslista"), "Generated title block is not imported as body text");
+  assert.ok(!imported.includes("Liitteet:"), "Generated end matter is not imported as body text");
+});

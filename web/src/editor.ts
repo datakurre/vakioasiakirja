@@ -520,8 +520,8 @@ export function initEditor() {
     broadcaster?.push(snapshot());
   }
 
-  downloadEl.title = "Lataa asiakirja (PDF, Word, Markdown) [Ctrl+Shift+S]";
-  downloadEl.setAttribute("aria-label", "Lataa asiakirja (PDF, Word, Markdown) [Ctrl+Shift+S]");
+  downloadEl.title = "Lataa asiakirja (PDF, Word, HTML, teksti, Markdown) [Ctrl+Shift+S]";
+  downloadEl.setAttribute("aria-label", "Lataa asiakirja (PDF, Word, HTML, teksti, Markdown) [Ctrl+Shift+S]");
 
   const downloadPdf = async () => {
     try {
