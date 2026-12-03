@@ -7,7 +7,6 @@ import { evaluateDocument, type Block, type InlineRun } from "./export-model.ts"
 
 export const TXT_MIME_TYPE = "text/plain;charset=utf-8";
 
-const PAGEBREAK_LINE = "* * *";
 const SIGNATURE_LINE = "_".repeat(32);
 
 function runsToText(runs: InlineRun[]): string {
@@ -86,8 +85,6 @@ class TextWriter {
           .split("\n")
           .map((l) => (l ? `> ${l}` : ">"))
           .join("\n");
-      case "pagebreak":
-        return PAGEBREAK_LINE;
       case "handsignature":
         // Room for the hand-written signature above each printed line.
         return b.lines.map((l) => `\n\n${SIGNATURE_LINE}\n${l}`).join("\n\n");

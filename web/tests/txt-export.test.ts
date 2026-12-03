@@ -115,7 +115,7 @@ Etunimi Sukunimi, puheenjohtaja
   assert.ok(txt.includes("Taulukko 1  Talous"), "Table caption is numbered");
   assert.ok(txt.includes("Tulot       100"), "Right-aligned column");
   assert.ok(!/\| ---/.test(txt) && !txt.includes(": Talous"), "Divider row and caption syntax are evaluated");
-  assert.ok(txt.includes("* * *"), "Page break");
+  assert.ok(!txt.includes("* * *"), "Page break directive is ignored");
   assert.ok(txt.includes("Päätös: Hyväksyttiin."), "Marginlabel div");
   assert.ok(txt.includes("Tämä asiakirja on sähköisesti allekirjoitettu.\n\nMatti Meikäläinen\nmatti@example.com"));
   assert.ok(txt.includes("________________________________\nEtunimi Sukunimi, puheenjohtaja"));

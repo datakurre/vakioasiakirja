@@ -2,7 +2,6 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from "fflate";
 import {
   evaluateDocument,
   extractFrontmatterAndBody,
-  runsToPlainText,
   type Block,
   type EvaluatedDocument,
   type InlineRun,
@@ -83,6 +82,7 @@ interface RenderContext {
 class DocxWriter {
   private orderedNums: Array<{ numId: number; ilvl: number }> = [];
   private links: string[] = [];
+  private inFootnote = 0;
   readonly footnotesXml: string[] = [];
   private doc: EvaluatedDocument;
 
@@ -102,12 +102,18 @@ class DocxWriter {
     let out = "";
     for (const r of runs) {
       if (r.format.footnote != null) {
-        out += this.footnoteReference(r.format.footnote);
+        // Word cannot nest a footnote inside a footnote, so inside one a nested
+        // note is marked with a superscript number.
+        out += this.inFootnote
+          ? `<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>${r.format.footnote}</w:t></w:r>`
+          : this.footnoteReference(r.format.footnote);
         continue;
       }
       const run = this.run(r.text, { ...r.format, bold: r.format.bold || extra.bold, italic: r.format.italic || extra.italic });
       const href = r.format.href;
-      if (href && !href.startsWith("#")) {
+      // A hyperlink needs a relationship in the part it appears in; footnotes
+      // have none, so links inside a footnote are kept as plain text.
+      if (href && !href.startsWith("#") && !this.inFootnote) {
         this.links.push(href);
         out += `<w:hyperlink r:id="rIdLink${this.links.length}" w:history="1">${run}</w:hyperlink>`;
       } else {
@@ -142,6 +148,7 @@ class DocxWriter {
     const note = this.doc.footnotes.find((f) => f.number === n);
     const ref = '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>';
     const blocks = note?.blocks ?? [];
+    this.inFootnote++;
     let body: string;
     if (blocks[0]?.type === "paragraph") {
       body =
@@ -155,6 +162,7 @@ class DocxWriter {
         `<w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>${ref}</w:p>` +
         blocks.map((b) => this.block(b, { indent: 0, depth: 0 })).join("");
     }
+    this.inFootnote--;
     this.footnotesXml.push(`<w:footnote w:id="${n}">${body}</w:footnote>`);
     return `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="${n}"/></w:r>`;
   }
@@ -192,7 +200,8 @@ class DocxWriter {
       case "list":
         return this.list(b, ctx);
       case "labeled": {
-        const label = `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(runsToPlainText(b.label))}: </w:t></w:r>`;
+        // The term keeps its runs, so a footnote in it is still a real footnote.
+        const label = this.runs(b.label, { bold: true }) + '<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">: </w:t></w:r>';
         const [first, ...rest] = b.blocks;
         if (first?.type === "paragraph") {
           return [this.para(label + this.runs(first.runs), [], ctx), this.blocks(rest, ctx)].filter(Boolean).join("\n");
@@ -217,8 +226,6 @@ class DocxWriter {
           .join("\n");
       case "blockquote":
         return this.blocks(b.blocks, { ...ctx, indent: ctx.indent + 720 });
-      case "pagebreak":
-        return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
       case "handsignature":
         return b.lines
           .map((l) => this.para(this.run(l, {}), [], undefined, "Handsignature"))

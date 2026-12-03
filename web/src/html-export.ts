@@ -58,7 +58,6 @@ tr.rule > td { border-top: 1px solid #888; }
 code, pre { font-family: Consolas, "Liberation Mono", monospace; font-size: 0.95em; background: #f4f4f4; }
 pre { padding: 0.6em 0.8em; overflow-x: auto; }
 blockquote { margin: 0 0 0.9em; padding-left: 1em; border-left: 3px solid #ddd; }
-.pagebreak { border: 0; border-top: 1px dashed #bbb; margin: 2em 0; }
 .handsignature { margin-top: 3.2em; }
 .esignatures { margin-top: 1.6em; }
 .esignatures p { margin-bottom: 0.6em; }
@@ -70,7 +69,6 @@ a { color: #0b57a4; }
 @media print {
   body { font-size: 11pt; }
   .sfs-document { max-width: none; padding: 0; }
-  .pagebreak { border: 0; margin: 0; break-after: page; }
   a { color: inherit; }
 }
 `;
@@ -159,8 +157,6 @@ class HtmlWriter {
         return `<pre><code>${escapeHtml(b.text)}</code></pre>`;
       case "blockquote":
         return `<blockquote>\n${this.blocks(b.blocks)}\n</blockquote>`;
-      case "pagebreak":
-        return '<hr class="pagebreak">';
       case "handsignature":
         return b.lines.map((l) => `<p class="handsignature">${escapeHtml(l)}</p>`).join("\n");
       case "esignatures":

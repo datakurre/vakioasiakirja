@@ -8,6 +8,8 @@ const jsdom = new JSDOM();
 (globalThis as unknown as { DOMParser: typeof DOMParser }).DOMParser = jsdom.window.DOMParser;
 
 import { exportToDocx, importFromDocx, extractFrontmatterAndBody } from "../src/docx.ts";
+import { exportToHtml } from "../src/html-export.ts";
+import { exportToTxt } from "../src/txt-export.ts";
 
 test("extractFrontmatterAndBody: splits YAML frontmatter from document body", () => {
   const source = `---
@@ -83,7 +85,7 @@ Etunimi Sukunimi, puheenjohtaja
   assert.ok(docXml.includes('w:val="ListBullet"'), "Document must contain ListBullet");
   assert.ok(docXml.includes('w:val="ListNumber"'), "Document must contain ListNumber");
   assert.ok(docXml.includes("<w:tbl>"), "Document must contain a table");
-  assert.ok(docXml.includes('<w:br w:type="page"/>'), "Document must contain a page break");
+  assert.ok(!docXml.includes('<w:br w:type="page"/>'), "Page break directives are ignored");
   assert.ok(docXml.includes("Aika ja paikka"), "Document must contain definition list term");
   assert.ok(docXml.includes("Etunimi Sukunimi, puheenjohtaja"), "Document must contain signature");
 
@@ -141,7 +143,7 @@ Sovittiin seuraavasta tapaamisesta.`;
   assert.ok(importedMd.includes("2. Päätös toinen"), "Preserves ordered list");
   assert.ok(importedMd.includes("| Asia | Tila |"), "Preserves table header");
   assert.ok(importedMd.includes("| Talous | Hyväksytty |"), "Preserves table data");
-  assert.ok(importedMd.includes("\\newpage"), "Preserves forced page break");
+  assert.ok(!importedMd.includes("\\newpage"), "Page break directives do not survive export");
   assert.ok(importedMd.includes("# 3 Seuraava kokous"), "Preserves heading after page break");
 });
 
@@ -435,4 +437,36 @@ test("exportToDocx & importFromDocx: round-trips numberless headings, nested lis
   assert.ok(imported.includes("::: esignatures\n- Matti Meikäläinen <matti@example.com>\n:::"));
   assert.ok(!imported.includes("Hallituksen kokous\n\n# Esityslista"), "Generated title block is not imported as body text");
   assert.ok(!imported.includes("Liitteet:"), "Generated end matter is not imported as body text");
+});
+
+test("exportToDocx: links and footnotes inside footnotes keep the package valid", () => {
+  const parts = docxParts("Teksti.[^1]\n\n[^1]: Katso [sivu](https://example.com) ja [^2].\n\n[^2]: sisempi\n");
+  assert.ok(!parts["word/footnotes.xml"].includes("rIdLink"), "No relationship ids inside footnotes");
+  assert.ok(!parts["word/_rels/footnotes.xml.rels"], "No dangling footnote relationships");
+  assert.ok(parts["word/footnotes.xml"].includes("sivu"), "Link text is kept");
+  assert.ok(!parts["word/footnotes.xml"].includes("footnoteReference w:id=\"2\""), "No nested footnote part");
+  for (const [name, xml] of Object.entries(parts)) {
+    const doc = new jsdom.window.DOMParser().parseFromString(xml, "application/xml");
+    assert.equal(doc.getElementsByTagName("parsererror").length, 0, `${name} must be well-formed`);
+  }
+});
+
+test("exportToDocx, exportToHtml, exportToTxt: a self-referencing footnote terminates", () => {
+  const src = "A[^a]\n\n[^a]: see [^a]\n";
+  assert.doesNotThrow(() => exportToDocx(src));
+  assert.doesNotThrow(() => exportToHtml(src));
+  assert.doesNotThrow(() => exportToTxt(src));
+  assert.ok(exportToTxt(src).includes("see"), "Footnote text is still rendered");
+});
+
+test("exportToDocx: inline \\newpage is dropped and the paragraph continues", () => {
+  const parts = docxParts("foo \\newpage bar\n");
+  assert.ok(!parts["word/document.xml"].includes('w:type="page"'), "No page break");
+  assert.ok(/foo bar/.test(parts["word/document.xml"]), "One paragraph with the text on both sides");
+});
+
+test("exportToDocx: a footnote in a definition-list term is a real footnote", () => {
+  const parts = docxParts("Otsikko[^1]\n: Kuvaus\n\n[^1]: Alaviite.\n");
+  assert.ok(parts["word/document.xml"].includes('<w:footnoteReference w:id="1"/>'), "Term references the footnote");
+  assert.ok(parts["word/footnotes.xml"].includes("Alaviite."), "Footnote text is written");
 });

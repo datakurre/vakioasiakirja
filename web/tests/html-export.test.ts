@@ -99,7 +99,7 @@ test("exportToHtml: evaluates heading numbering, lists and special blocks", () =
   assert.equal(doc.querySelector("tbody td:nth-child(2)")?.getAttribute("style"), "text-align: right");
   assert.equal(doc.querySelector("figure img")?.getAttribute("src"), "logo.png");
   assert.equal(doc.querySelector("figure:not(.table) figcaption")?.textContent, "Kuva 1Logo");
-  assert.ok(doc.querySelector("hr.pagebreak"));
+  assert.ok(!doc.querySelector("hr.pagebreak"), "Page break directive is ignored");
   assert.equal(doc.querySelector("p.handsignature")?.textContent, "Etunimi Sukunimi");
   assert.equal(doc.querySelector(".endmatter dt")?.textContent, "Jakelu");
   assert.equal(doc.querySelector("sup.footnote-ref a")?.getAttribute("href"), "#fn-1");

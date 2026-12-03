@@ -10,8 +10,9 @@
 //   (md-to-typst emits Typst `+` items, which ignore the Markdown start number);
 //   bullet items use the Finnish en dash marker;
 // - definition lists and `::: {.marginlabel label="…"}` become labelled blocks;
-// - `::: handsignature`, `::: esignatures`, `::: pagebreak` and `\newpage`
-//   are evaluated; unknown divs pass their content through;
+// - `::: handsignature`, `::: esignatures` and `::: pagebreak` / `\newpage`
+//   (page breaks are ignored in every export) are evaluated; unknown divs
+//   pass their content through;
 // - a ": Otsikko" / "Table: Otsikko" line before a table becomes a numbered
 //   "Taulukko N" caption, an image alone in a paragraph a "Kuva N" figure;
 // - "--" / "---" become en / em dashes and straight quotes Finnish quotes,
@@ -79,7 +80,6 @@ export type Block =
   | { type: "figure"; src: string; alt: string; label: string; runs: InlineRun[] }
   | { type: "code"; text: string }
   | { type: "blockquote"; blocks: Block[] }
-  | { type: "pagebreak" }
   | { type: "handsignature"; lines: string[] }
   | { type: "esignatures"; sentence: string; signees: Array<{ name: string; email: string }> };
 
@@ -174,6 +174,7 @@ class Evaluator {
   private tableCount = 0;
   private figureCount = 0;
   private footnoteCount = 0;
+  private expandingNotes = new Set<number>();
   private pendingCaption: InlineRun[] | null = null;
   private env: FootnoteEnv = {};
   // Block content of reference footnotes ([^id]: …), keyed by footnote id.
@@ -254,12 +255,21 @@ class Evaluator {
     const id = (t.meta as { id?: number } | undefined)?.id;
     const entry = id != null ? this.env.footnotes?.list?.[id] : undefined;
     let blocks: Block[] = [];
-    if (entry?.tokens) {
-      // Inline note ^[…]: its tokens are inline children.
-      const runs = this.inlines(entry.tokens);
-      blocks = runs.length ? [{ type: "paragraph", runs }] : [];
-    } else if (id != null && this.refNotes.has(id)) {
-      blocks = this.blocks(this.refNotes.get(id)!, { i: 0 });
+    // A note that refers back to itself, directly or through another note, is
+    // numbered but its text is not expanded again, so the walk terminates.
+    if (id == null || !this.expandingNotes.has(id)) {
+      if (id != null) this.expandingNotes.add(id);
+      try {
+        if (entry?.tokens) {
+          // Inline note ^[…]: its tokens are inline children.
+          const runs = this.inlines(entry.tokens);
+          blocks = runs.length ? [{ type: "paragraph", runs }] : [];
+        } else if (id != null && this.refNotes.has(id)) {
+          blocks = this.blocks(this.refNotes.get(id)!, { i: 0 });
+        }
+      } finally {
+        if (id != null) this.expandingNotes.delete(id);
+      }
     }
     this.footnotes.push({ number: n, blocks });
     return n;
@@ -358,7 +368,7 @@ class Evaluator {
 
   private paragraph(inline: Token, tokens: Token[], next: number): Block[] {
     const content = (inline.content ?? "").trim();
-    if (PAGEBREAK_PARAGRAPH_RE.test(content)) return [{ type: "pagebreak" }];
+    if (PAGEBREAK_PARAGRAPH_RE.test(content)) return [];
     const children = inline.children ?? [];
     const visible = children.filter((c) => c.type !== "softbreak");
     if (visible.length === 1 && visible[0].type === "image") {
@@ -373,28 +383,15 @@ class Evaluator {
       this.pendingCaption = stripLeading(this.inlines(children), /^(?:Table:|:)\s+/);
       return [];
     }
-    // A \newpage inside running text splits the paragraph (md-to-typst
-    // emits #pagebreak() at that point).
-    const out: Block[] = [];
-    let current: InlineRun[] = [];
-    for (const run of this.inlines(children)) {
-      if (run.format.code || !INLINE_PAGEBREAK_RE.test(run.text)) {
-        current.push(run);
-        continue;
-      }
-      const parts = run.text.split(new RegExp(INLINE_PAGEBREAK_RE.source, "gi"));
-      parts.forEach((part, idx) => {
-        if (idx > 0) {
-          if (current.length) out.push({ type: "paragraph", runs: trimRuns(current) });
-          out.push({ type: "pagebreak" });
-          current = [];
-        }
-        if (part) current.push({ text: part, format: run.format });
-      });
-    }
-    const rest = trimRuns(current);
-    if (rest.length) out.push({ type: "paragraph", runs: rest });
-    return out;
+    // A \newpage inside running text is a page break, which no export emits,
+    // so it is dropped and the paragraph carries on.
+    const runs = this.inlines(children).flatMap((run) => {
+      if (run.format.code || !INLINE_PAGEBREAK_RE.test(run.text)) return [run];
+      const text = run.text.replace(new RegExp("[ \\t]*" + INLINE_PAGEBREAK_RE.source, "gi"), "");
+      return text ? [{ ...run, text }] : [];
+    });
+    const rest = trimRuns(runs);
+    return rest.length ? [{ type: "paragraph", runs: rest }] : [];
   }
 
   private list(tokens: Token[], cur: { i: number }): Block {
@@ -648,7 +645,7 @@ export function evaluateDocument(source: string): EvaluatedDocument {
         for (const b of inner) blocks.push(b.type === "paragraph" ? { type: "marginnote", runs: b.runs } : b);
       }
     } else if (name === "pagebreak" || name === "newpage") {
-      blocks.push({ type: "pagebreak" });
+      // Page breaks are ignored in every export; any content is kept.
       if (seg.text.trim()) blocks.push(...ev.parseMarkdown(seg.text));
     } else blocks.push(...ev.parseMarkdown(seg.text));
   }
