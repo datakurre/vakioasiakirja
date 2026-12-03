@@ -30,7 +30,7 @@ export function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-// Errors and status updates land in a transient bottom-right toast instead of the status bar:
+// Errors and status updates land in a transient top-right toast instead of the status bar:
 // compiler and connection messages can be long and multi-line, and inlining
 // them would reflow the bar. The toast is dismissable by mouse, its close button, or Escape.
 // Returns a `toast(message, type?)` bound to the given container.

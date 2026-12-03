@@ -487,11 +487,11 @@ body.keyboard #vim-mode:not([hidden]) {
   outline-offset: 1px;
 }
 
-/* --- Error toasts (bottom right) --- */
+/* --- Error toasts (top right) --- */
 #toasts {
   position: fixed;
   right: 1rem;
-  bottom: calc(0.5rem + env(safe-area-inset-bottom));
+  top: calc(0.5rem + env(safe-area-inset-top));
   z-index: 1000;
   display: flex;
   flex-direction: column;
