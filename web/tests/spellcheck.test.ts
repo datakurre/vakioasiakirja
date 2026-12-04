@@ -124,6 +124,8 @@ test("Voikko integration: inflections and compounds pass, typos fail", async (t)
     assert.equal(voikko.spell("pöytäkirjapohja"), true);
     assert.equal(voikko.spell("koirra"), false);
     assert.equal(voikko.spell("EU-maa"), true);
+    assert.equal(voikko.spell("LEGO-palikka"), false, "libvoikko checks mixed case exactly");
+    assert.equal(withAllowList(voikko, ["LEGO"]).spell("LEGO-palikka"), true, "The allow-list accepts it");
     assert.ok(voikko.suggest("koirra").includes("koira"), "suggest(\"koirra\") includes \"koira\"");
     const text = "Kokouksessa käytettiin pöytäkirjapohjaa EU-maassa, mutta koirra puuttui.";
     assert.deepEqual(findMisspellings(text, voikko.spell).map((m) => m.word), ["koirra"]);

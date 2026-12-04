@@ -309,20 +309,22 @@ export function withAllowList<S extends Speller>(speller: S, words: Iterable<str
 let finnish: Promise<Speller> | undefined;
 
 /**
- * Load the Finnish speller (memoised): Voikko with the self-hosted wasm and
- * dictionary under `${BASE_URL}voikko/`. Resolved against the document, so a
- * relative base ("./") works too. On failure it rejects with a clear error,
- * which the editors toast before unchecking the box, and a later call retries.
+ * Load the Finnish speller: Voikko with the self-hosted wasm and dictionary
+ * under `${BASE_URL}voikko/`. The engine is memoised; the allow-list is read
+ * on each call, so a config set after the first toggle still applies. Resolved
+ * against the document, so a relative base ("./") works too. On failure it
+ * rejects with a clear error, which the editors toast before unchecking the
+ * box, and a later call retries.
  */
 export function loadFinnish(): Promise<Speller> {
   finnish ??= (async (): Promise<Speller> => {
     const base = new URL(`${import.meta.env.BASE_URL}voikko/`, document.baseURI).href;
-    return withAllowList(await createVoikkoSpeller(base), getSpellAllowWords());
+    return createVoikkoSpeller(base);
   })().catch((e) => {
     finnish = undefined; // allow a retry
     throw e instanceof Error ? e : new Error(String(e));
   });
-  return finnish;
+  return finnish.then((speller) => withAllowList(speller, getSpellAllowWords()));
 }
 
 /** Wrap a raw spell function with a cache; Voikko calls cross into wasm. */
