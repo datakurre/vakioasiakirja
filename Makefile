@@ -65,6 +65,32 @@ web:  ## Build the browser editor prototype (nix build .#web → web/dist)
 	@rm -rf web/dist && cp -rL result/ web/dist && chmod -R u+w web/dist
 	@echo "Built web/dist (open with any static file server)."
 
+# Finnish speller for the browser editor: libvoikko (WebAssembly) and the
+# voikko-fi dictionary, built by the flake's `voikko` output into web/public/voikko/.
+VOIKKO_OUT := web/public/voikko
+
+.PHONY: voikko-create
+voikko-create:  ## First-time build of the Finnish speller into web/public/voikko/ (refuses if already present)
+	@if [ -e $(VOIKKO_OUT)/libvoikko.wasm ]; then echo "$(VOIKKO_OUT) is already populated; use 'make voikko-update'." >&2; exit 1; fi
+	@$(MAKE) --no-print-directory voikko-build
+
+.PHONY: voikko-update
+voikko-update:  ## Re-pin upstream (LIBVOIKKO_TAG=, VOIKKO_FI_TAG=, optional), rebuild and replace web/public/voikko/
+	@if [ -n "$(LIBVOIKKO_TAG)$(VOIKKO_FI_TAG)" ]; then \
+	  python3 scripts/voikko-pin.py $(if $(LIBVOIKKO_TAG),--libvoikko $(LIBVOIKKO_TAG)) $(if $(VOIKKO_FI_TAG),--voikko-fi $(VOIKKO_FI_TAG)) || exit 1; \
+	fi
+	@$(MAKE) --no-print-directory voikko-build
+	@echo "Now update the versions and commits in $(VOIKKO_OUT)/NOTICE.txt and the comments in flake.nix, then review and commit."
+
+.PHONY: voikko-build
+voikko-build:
+	@out=$$(nix build .#voikko --no-link --print-out-paths --print-build-logs) && \
+	mkdir -p $(VOIKKO_OUT) && \
+	find $(VOIKKO_OUT) -mindepth 1 ! -name NOTICE.txt -exec rm -rf {} + && \
+	cp -rL "$$out"/. $(VOIKKO_OUT)/ && chmod -R u+w $(VOIKKO_OUT) && \
+	echo "Built into $(VOIKKO_OUT)/:" && \
+	sha256sum $(VOIKKO_OUT)/libvoikko.wasm $(VOIKKO_OUT)/5/mor-standard/mor.vfst
+
 .PHONY: web-dev
 web-dev:  ## Run the browser editor prototype in dev mode (npm)
 	@cd web && npm install && npm run dev

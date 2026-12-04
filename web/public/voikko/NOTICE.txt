@@ -1,0 +1,42 @@
+Finnish spell checking (Voikko) — third-party components and licences
+=====================================================================
+
+The files in this directory are NOT covered by the editor's MIT licence.
+They are separate works, shipped unmodified next to the application and
+loaded by it at run time only when the user enables "Oikoluku".
+
+voikko-fi 2.6 — Finnish dictionary
+  Files:   5/mor-standard/index.txt
+           5/mor-standard/mor.vfst
+           5/mor-standard/autocorr.vfst
+  Licence: GNU General Public License, version 2 or (at your option) any
+           later version. Full text: COPYING
+  Copyright 2006-2026 Hannu Väisänen, Harri Pitkänen, Teemu Likonen and
+  others (see index.txt).
+  Source:  https://github.com/voikko/corevoikko, tag rel-voikko-fi-2.6
+           (commit d5df3d957e5c40d8a29732fd1283711332113ab5), directory
+           voikko-fi/. Built with `make vvfst` (default configuration).
+
+libvoikko 4.3.3 — spelling engine, compiled to WebAssembly with Emscripten
+  Files:   libvoikko.mjs, libvoikko.wasm
+  Licence: this build contains only the core library and the VFST backend
+           (HFST disabled), which libvoikko's README lists as available under
+           Mozilla Public License 1.1, or GNU General Public License version 2
+           or later, or GNU Lesser General Public License version 2.1 or
+           later, at your option. Texts: COPYING.libvoikko (GPL 2, the licence
+           of libvoikko as a whole) and LICENSE.CORE.libvoikko (MPL 1.1,
+           LGPL 2.1).
+  Source:  https://github.com/voikko/corevoikko, tag rel-libvoikko-4.3.3
+           (commit 4b838726d6e11af235b5aba50dcc056bc17c8176), directory
+           libvoikko/. Built with upstream's js/configure.sh and
+           `js/build.sh plain`, adding the Emscripten flags EXPORT_ES6=1 and
+           'FS' to EXPORTED_RUNTIME_METHODS (output named libvoikko.mjs).
+
+How these files are built
+  The vakioasiakirja repository's flake.nix builds them reproducibly from
+  the pinned sources above (packages voikkoWasm, voikkoFi and voikko):
+
+      nix build .#voikko        # result/ holds this directory's contents
+      make voikko               # builds and copies into web/public/voikko/
+
+  This NOTICE.txt is maintained by hand and is not part of the build output.

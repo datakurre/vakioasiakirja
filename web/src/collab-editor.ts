@@ -16,6 +16,7 @@ import type { Logo, RenderOptions } from "./preview.ts";
 import { createToaster, bytesToBase64, base64ToBytes, type ToastType } from "./ui.ts";
 import { getCollabUrl, getCollabWsUrl } from "./config.ts";
 import { SelectionHighlighter } from "./selection-highlighter.ts";
+import { spellcheck, loadFinnish } from "./spellcheck.ts";
 import type { SelectionPayload } from "./share.ts";
 import { FileManager, type FileMeta, formatFileDate } from "./files.ts";
 import { createAutoscrollTracker } from "./autoscroll.ts";
@@ -540,6 +541,7 @@ export async function initCollabEditor(roomId: string, token: string) {
   const logoLabelEl = document.getElementById("logo-label") as HTMLElement;
   const vimEl = document.getElementById("vim") as HTMLInputElement;
   const vimModeEl = document.getElementById("vim-mode")!;
+  const spellEl = document.getElementById("spell") as HTMLInputElement;
   const resetEl = document.getElementById("reset") as HTMLButtonElement;
   const shareEl = document.getElementById("share") as HTMLButtonElement;
   const toastsEl = document.getElementById("toasts")!;
@@ -936,6 +938,11 @@ export async function initCollabEditor(roomId: string, token: string) {
   const vimWanted = localStorage.getItem(STORE_VIM) === "1";
   vimEl.checked = vimWanted;
 
+  // Finnish spell checking preference (same key as the solo editor).
+  const STORE_SPELL = "sfs2487.spellcheck";
+  const spellCompartment = new Compartment();
+  spellEl.checked = localStorage.getItem(STORE_SPELL) === "1";
+
   const kbMedia = window.matchMedia("(hover: hover) and (pointer: fine)");
   let keyboardPresent = kbMedia.matches;
   if (keyboardPresent) document.body.classList.add("keyboard");
@@ -993,6 +1000,7 @@ export async function initCollabEditor(roomId: string, token: string) {
     parent: editorEl,
     extensions: [
       vimCompartment.of(vimWanted && keyboardPresent ? vim() : []),
+      spellCompartment.of([]),
       lineNumbers(),
       drawSelection(),
       selectionTheme,
@@ -1129,6 +1137,30 @@ export async function initCollabEditor(roomId: string, token: string) {
     applyVim();
     editor.focus();
   });
+  async function applySpell() {
+    if (!spellEl.checked) {
+      editor.dispatch({ effects: spellCompartment.reconfigure([]) });
+      return;
+    }
+    const previous = statusEl.textContent ?? "";
+    setStatus("ladataan oikolukua…");
+    try {
+      const speller = await loadFinnish();
+      if (spellEl.checked) editor.dispatch({ effects: spellCompartment.reconfigure(spellcheck(speller)) });
+    } catch (e) {
+      spellEl.checked = false;
+      localStorage.setItem(STORE_SPELL, "0");
+      toast(`Oikolukua ei voitu ladata: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (statusEl.textContent === "ladataan oikolukua…") setStatus(previous);
+    }
+  }
+  spellEl.addEventListener("change", () => {
+    localStorage.setItem(STORE_SPELL, spellEl.checked ? "1" : "0");
+    void applySpell();
+    editor.focus();
+  });
+  if (spellEl.checked) void applySpell();
   function onKeyboard() {
     if (keyboardPresent) return;
     keyboardPresent = true;

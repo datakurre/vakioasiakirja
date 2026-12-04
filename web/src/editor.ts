@@ -20,6 +20,7 @@ import {
   type SelectionPayload,
 } from "./share.ts";
 import { SelectionHighlighter } from "./selection-highlighter.ts";
+import { spellcheck, loadFinnish } from "./spellcheck.ts";
 import { FileManager, formatFileDate } from "./files.ts";
 import { getCollabUrl } from "./config.ts";
 import { getActiveBranding } from "./branding.ts";
@@ -41,6 +42,7 @@ export function initEditor() {
   const logoClearEl = document.getElementById("logo-clear") as HTMLButtonElement;
   const vimEl = document.getElementById("vim") as HTMLInputElement;
   const vimModeEl = document.getElementById("vim-mode")!;
+  const spellEl = document.getElementById("spell") as HTMLInputElement;
   const resetEl = document.getElementById("reset") as HTMLButtonElement;
   const toastsEl = document.getElementById("toasts")!;
   const mainEl = document.querySelector("main")!;
@@ -116,12 +118,13 @@ export function initEditor() {
     },
   );
 
-  // --- localStorage persistence (document, logo, vim, split) ---
+  // --- localStorage persistence (document, logo, vim, spell, split) ---
   const STORE = {
     doc: "sfs2487.doc",
     logo: "sfs2487.logo",
     logoCleared: "sfs2487.logoCleared",
     vim: "sfs2487.vim",
+    spell: "sfs2487.spellcheck",
     split: "sfs2487.split",
   };
   interface StoredLogo { path: string; name: string; b64: string }
@@ -578,6 +581,11 @@ export function initEditor() {
   const vimWanted = lsGet(STORE.vim) === "1";
   vimEl.checked = vimWanted;
 
+  // Finnish spell checking also lives in a compartment; the Voikko speller is
+  // loaded lazily (see applySpell()), so the editor starts without it.
+  const spellCompartment = new Compartment();
+  spellEl.checked = lsGet(STORE.spell) === "1";
+
   // Vim only makes sense with a physical keyboard, so it is gated on the same
   // signals the CSS uses to reveal the control: a precise pointer + hover
   // (mouse/trackpad, which implies a keyboard), or real keyboard input detected
@@ -720,6 +728,7 @@ export function initEditor() {
     doc: fileManager.getActiveFile().content,
     extensions: [
       vimCompartment.of(vimWanted && keyboardPresent ? vim() : []),
+      spellCompartment.of([]),
       lineNumbers(),
       history(),
       drawSelection(),
@@ -880,6 +889,33 @@ export function initEditor() {
     applyVim();
     editor.focus();
   });
+
+  // Load the speller on demand; on failure, report it and uncheck the box.
+  async function applySpell() {
+    if (!spellEl.checked) {
+      editor.dispatch({ effects: spellCompartment.reconfigure([]) });
+      return;
+    }
+    const previous = statusEl.textContent ?? "";
+    setStatus("ladataan oikolukua…");
+    try {
+      const speller = await loadFinnish();
+      if (spellEl.checked) editor.dispatch({ effects: spellCompartment.reconfigure(spellcheck(speller)) });
+    } catch (e) {
+      spellEl.checked = false;
+      lsSet(STORE.spell, "0");
+      toast(`Oikolukua ei voitu ladata: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      if (statusEl.textContent === "ladataan oikolukua…") setStatus(previous);
+    }
+  }
+
+  spellEl.addEventListener("change", () => {
+    lsSet(STORE.spell, spellEl.checked ? "1" : "0");
+    void applySpell();
+    editor.focus();
+  });
+  if (spellEl.checked) void applySpell();
 
   // Reveal and enable Vim once a keyboard is detected — covers a tablet with a
   // keyboard but a coarse pointer, which the media query above misses (e.g. an

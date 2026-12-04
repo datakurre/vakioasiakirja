@@ -415,6 +415,40 @@ body.keyboard #vim-label {
   display: inline-flex;
 }
 
+/* Finnish spell checking (src/spellcheck.ts). Unlike Vim it is useful on touch
+   devices too, so the toggle is always shown. */
+#spell-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.cm-misspelt {
+  text-decoration: underline wavy var(--brand-danger, #c91a09);
+  text-decoration-skip-ink: none;
+  text-underline-offset: 2px;
+}
+
+.cm-spell-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  font-size: 0.85rem;
+}
+
+.cm-spell-suggest button {
+  font: inherit;
+  padding: 0.1rem 0.4rem;
+  border: 1px solid var(--brand-border, #e5e7eb);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--brand-text, #05131d);
+  cursor: pointer;
+}
+
 /* The current Vim mode, shown as a coloured badge only while Vim is on (and a
    keyboard is present, so it never appears on a phone). */
 #vim-mode {
@@ -1025,6 +1059,7 @@ body.viewer #editor,
 body.viewer #divider,
 body.viewer #view-toggle,
 body.viewer #vim-label,
+body.viewer #spell-label,
 body.viewer #vim-mode,
 body.viewer .bar-right,
 body.viewer #share-panel {

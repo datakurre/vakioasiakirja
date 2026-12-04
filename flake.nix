@@ -29,6 +29,108 @@
           ps.mkdocs-material
         ]);
 
+        # Finnish spell checking for the browser editor ("Oikoluku"): libvoikko
+        # compiled to WebAssembly with Emscripten, plus the voikko-fi
+        # dictionary, both built from upstream corevoikko release tags.
+        # `make voikko` copies the result into web/public/voikko/, where it is
+        # committed (the GitHub Pages build of the editor runs without Nix).
+        #
+        # libvoikko 4.3.3 (tag rel-libvoikko-4.3.3, commit 4b838726). Uses
+        # upstream's own Emscripten build (libvoikko/js/configure.sh and
+        # `js/build.sh plain`, see the corevoikko wiki page "JavaScript"), with
+        # two flags added so the editor can load it: EXPORT_ES6 (an ES module
+        # that `import()` works on in browsers and Node) and FS in the exported
+        # runtime methods (so the dictionary files can be written into the
+        # virtual file system before init). Upstream's CommonJS footer is
+        # dropped, as it does not apply to an ES module.
+        voikkoWasm = pkgs.stdenvNoCC.mkDerivation {
+          pname = "libvoikko-wasm";
+          version = "4.3.3";
+          src = pkgs.fetchFromGitHub {
+            owner = "voikko";
+            repo = "corevoikko";
+            rev = "rel-libvoikko-4.3.3";
+            hash = "sha256-iWBIXAJKzjSP5mEBSfI+uZl0b2wRsjrYfdX2cHF/uuk=";
+          };
+          sourceRoot = "source/libvoikko";
+          nativeBuildInputs = [
+            pkgs.emscripten pkgs.autoconf pkgs.automake pkgs.libtool
+            pkgs.pkg-config pkgs.python3 pkgs.gnumake pkgs.nodejs
+          ];
+          postPatch = ''
+            substituteInPlace js/build.sh \
+              --replace-fail "-o js/libvoikko.js" "-o js/libvoikko.mjs -s EXPORT_ES6=1" \
+              --replace-fail "EXPORTED_RUNTIME_METHODS=\"['cwrap']\"" \
+                             "EXPORTED_RUNTIME_METHODS=\"['cwrap','FS']\"" \
+              --replace-fail "cat js/libvoikko.js js/commonjs-footer.js > js/js-libvoikko.js" ""
+          '';
+          configurePhase = ''
+            runHook preConfigure
+            export HOME=$TMPDIR
+            # Start from the prebuilt system libraries; the store copy is read-only.
+            export EM_CACHE=$TMPDIR/emcache
+            mkdir -p "$EM_CACHE"
+            cp -Lr ${pkgs.emscripten}/share/emscripten/cache/. "$EM_CACHE/"
+            chmod -R u+rwX "$EM_CACHE"
+            patchShebangs autogen.sh js
+            ./autogen.sh
+            js/configure.sh
+            runHook postConfigure
+          '';
+          buildPhase = ''
+            runHook preBuild
+            js/build.sh plain
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm644 js/libvoikko.mjs $out/libvoikko.mjs
+            install -Dm644 js/libvoikko.wasm $out/libvoikko.wasm
+            install -Dm644 COPYING $out/COPYING.libvoikko
+            install -Dm644 LICENSE.CORE $out/LICENSE.CORE.libvoikko
+            runHook postInstall
+          '';
+        };
+
+        # voikko-fi 2.6 (tag rel-voikko-fi-2.6, commit d5df3d95): `make vvfst`
+        # with foma and libvoikko's voikkovfstc, installed in libvoikko's
+        # format-5 layout (5/mor-standard/{index.txt,mor.vfst,autocorr.vfst}).
+        voikkoFi = pkgs.stdenvNoCC.mkDerivation {
+          pname = "voikko-fi";
+          version = "2.6";
+          src = pkgs.fetchFromGitHub {
+            owner = "voikko";
+            repo = "corevoikko";
+            rev = "rel-voikko-fi-2.6";
+            hash = "sha256-yYV8DHhILpcAG9gbEO67fdrX44Z2hOqkLbp9bBTSNuk=";
+          };
+          sourceRoot = "source/voikko-fi";
+          nativeBuildInputs = [ pkgs.foma pkgs.libvoikko pkgs.python3 pkgs.gnumake ];
+          buildPhase = ''
+            runHook preBuild
+            make vvfst
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            make vvfst-install DESTDIR=$out
+            install -Dm644 COPYING $out/COPYING
+            runHook postInstall
+          '';
+        };
+
+        # What web/public/voikko/ holds: the ES module and wasm, the dictionary
+        # in the layout libvoikko searches (configure --with-dictionary-path=/),
+        # and the licence texts. The hand-written web/public/voikko/NOTICE.txt
+        # (sources, versions, licences) is kept next to them by `make voikko`.
+        voikko = pkgs.runCommandLocal "voikko-web" { } ''
+          mkdir -p $out/5
+          cp ${voikkoWasm}/libvoikko.mjs ${voikkoWasm}/libvoikko.wasm $out/
+          cp -r ${voikkoFi}/5/mor-standard $out/5/
+          cp ${voikkoFi}/COPYING $out/COPYING
+          cp ${voikkoWasm}/COPYING.libvoikko ${voikkoWasm}/LICENSE.CORE.libvoikko $out/
+        '';
+
         # Browser editor prototype (web/): a typst.ts Markdown→PDF spike,
         # built into a static bundle. A relative base ("./") lets it be
         # served from any path — in particular GitHub Pages' project subpath
