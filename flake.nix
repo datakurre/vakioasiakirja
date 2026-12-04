@@ -146,6 +146,13 @@
           # and leaves the public build unchanged; override to wire a deployed
           # Worker, e.g. `VITE_SIGNALING_URL=https://… nix build --impure .#web`.
           VITE_SIGNALING_URL = builtins.getEnv "VITE_SIGNALING_URL";
+          # src is web/ alone, so point the prebuild's association-config
+          # generator (scripts/sync-association-config.ts) at the config
+          # explicitly; public/association-config.js is generated, not tracked.
+          ASSOCIATION_CONFIG =
+            if builtins.pathExists ./association.config.ts
+            then ./association.config.ts
+            else ./association.config.example.ts;
           installPhase = ''
             runHook preInstall
             cp -r dist $out
