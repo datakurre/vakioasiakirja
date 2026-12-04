@@ -7,6 +7,14 @@ interface ImportMetaEnv {
   readonly VITE_COLLAB_URL?: string;
 }
 
+// Build-time organisation config (see vite.config.ts).
+declare const __ORGANIZATION_CONFIG__: {
+  spellcheck?: {
+    /** Words the Finnish speller accepts without checking (see association.config.example.ts). */
+    allowWords?: readonly string[];
+  };
+};
+
 declare module "markdown-it-deflist" {
   import type MarkdownIt from "markdown-it";
   const plugin: (md: MarkdownIt) => void;

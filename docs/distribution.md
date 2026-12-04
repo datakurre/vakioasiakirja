@@ -115,7 +115,7 @@ export const config = {
 };
 ```
 
-`spellcheck.allowWords` lists words the Finnish speller ("Oikoluku") must accept, such as brand names and acronyms. Matching is case-insensitive. The app reads the list from `window.__ASSOCIATION_CONFIG__.spellcheck.allowWords`, so your build must pass that key through to the page (the branding fields are read from the same global).
+`spellcheck.allowWords` lists words the Finnish speller ("Oikoluku") must accept, such as brand names and acronyms. Matching is case-insensitive. `web/vite.config.ts` reads it from `association.config.ts` (or the example) at build time and injects it into the bundle as `__ORGANIZATION_CONFIG__.spellcheck.allowWords`; a downstream build that injects its own `__ORGANIZATION_CONFIG__` must include the `spellcheck` key.
 
 ### 3.2 Hierarchical SVG Logo Resolution
 

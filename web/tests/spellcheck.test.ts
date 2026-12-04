@@ -100,15 +100,15 @@ test("withAllowList: listed words pass in any case, hyphen parts are checked", (
   assert.equal(withAllowList(base, []), base, "Empty list returns the speller unchanged");
 });
 
-test("getSpellAllowWords: reads the association config and ignores bad entries", () => {
-  const g = globalThis as any;
-  g.window = { __ASSOCIATION_CONFIG__: { spellcheck: { allowWords: ["LEGO", 3, "  ", "PDF"] } } };
+test("getSpellAllowWords: reads the organisation config and ignores bad entries", () => {
+  const g = globalThis as { __ORGANIZATION_CONFIG__?: unknown };
+  g.__ORGANIZATION_CONFIG__ = { spellcheck: { allowWords: ["LEGO", 3, "  ", "PDF"] } };
   try {
     assert.deepEqual(getSpellAllowWords(), ["LEGO", "PDF"]);
   } finally {
-    delete g.window;
+    delete g.__ORGANIZATION_CONFIG__;
   }
-  assert.deepEqual(getSpellAllowWords(), [], "No window means no allowed words");
+  assert.deepEqual(getSpellAllowWords(), [], "No organisation config means no allowed words");
 });
 
 test("Voikko integration: inflections and compounds pass, typos fail", async (t) => {

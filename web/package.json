@@ -6,14 +6,11 @@
   "description": "Browser-only Markdown-to-PDF editor for SFS 2487:2024 (typst.ts prototype)",
   "license": "MIT",
   "scripts": {
-    "predev": "node --experimental-strip-types scripts/sync-association-config.ts",
     "dev": "vite",
-    "prebuild": "node --experimental-strip-types scripts/sync-association-config.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "node --test --experimental-strip-types tests/**/*.test.ts && node --experimental-strip-types scripts/test-phase1.ts && node --experimental-strip-types scripts/test-phase3.ts && node --experimental-strip-types scripts/test-phase4.ts && node --experimental-strip-types scripts/test-phase5.ts",
-    "convert": "node --experimental-strip-types scripts/convert.ts",
-    "sync-association-config": "node --experimental-strip-types scripts/sync-association-config.ts"
+    "convert": "node --experimental-strip-types scripts/convert.ts"
   },
   "dependencies": {
     "@codemirror/lang-markdown": "^6.3.1",

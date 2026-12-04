@@ -89,27 +89,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2b. The association config changes with each organisation deploy, and the
-  // allow-list and branding must not lag a version behind: Network-First.
-  if (url.pathname.endsWith("/association-config.js")) {
-    event.respondWith(
-      (async () => {
-        const cache = await caches.open(CACHE);
-        try {
-          const res = await fetch(req);
-          if (res && res.ok) {
-            cache.put(req, res.clone());
-            return res;
-          }
-        } catch {
-          // Offline: fall through to the cached copy.
-        }
-        return (await cache.match(req)) || fetch(req);
-      })(),
-    );
-    return;
-  }
-
   // 3. Other same-origin GET requests (fonts, icons, manifest): Stale-While-Revalidate
   event.respondWith(
     (async () => {

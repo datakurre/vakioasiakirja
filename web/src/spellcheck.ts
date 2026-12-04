@@ -278,12 +278,13 @@ export async function createVoikkoSpeller(
 
 /**
  * Words the association accepts without checking (brand names, acronyms),
- * read from window.__ASSOCIATION_CONFIG__.spellcheck.allowWords. Non-string and
- * blank entries are ignored.
+ * read from spellcheck.allowWords of the build-time organisation config
+ * (__ORGANIZATION_CONFIG__, injected by vite.config.ts from the association
+ * config). Non-string and blank entries are ignored.
  */
 export function getSpellAllowWords(): string[] {
-  const cfg = typeof window !== "undefined" ? (window as any).__ASSOCIATION_CONFIG__ : undefined;
-  const words: unknown = cfg?.spellcheck?.allowWords;
+  const words: unknown =
+    typeof __ORGANIZATION_CONFIG__ !== "undefined" ? __ORGANIZATION_CONFIG__.spellcheck?.allowWords : undefined;
   return Array.isArray(words) ? words.filter((w): w is string => typeof w === "string" && w.trim() !== "") : [];
 }
 
