@@ -109,8 +109,13 @@ export const config = {
       defaultFileName: "syyskokous-kutsu.md",
     },
   ],
+  spellcheck: {
+    allowWords: ["LEGO"],
+  },
 };
 ```
+
+`spellcheck.allowWords` lists words the Finnish speller ("Oikoluku") must accept, such as brand names and acronyms. Matching is case-insensitive. The app reads the list from `window.__ASSOCIATION_CONFIG__.spellcheck.allowWords`, so your build must pass that key through to the page (the branding fields are read from the same global).
 
 ### 3.2 Hierarchical SVG Logo Resolution
 

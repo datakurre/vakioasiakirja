@@ -43,6 +43,10 @@ export interface AssociationConfig {
     website?: string;
   };
   templates: TemplateDefinition[];
+  spellcheck?: {
+    /** Words the Finnish speller accepts without checking, e.g. brand names or acronyms. Case-insensitive. */
+    allowWords?: string[];
+  };
 }
 
 export const config: AssociationConfig = {
@@ -110,4 +114,8 @@ export const config: AssociationConfig = {
       defaultFileName: "muistio.md",
     },
   ],
+  spellcheck: {
+    // Brand names and acronyms the Finnish speller must accept.
+    allowWords: [],
+  },
 };

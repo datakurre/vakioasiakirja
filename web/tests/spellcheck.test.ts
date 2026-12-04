@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { findMisspellings, skipRanges, cachedSpell, createVoikkoSpeller, VOIKKO_DICTIONARY_FILES } from "../src/spellcheck.ts";
+import {
+  findMisspellings, skipRanges, cachedSpell, createVoikkoSpeller, VOIKKO_DICTIONARY_FILES,
+  withAllowList, getSpellAllowWords,
+} from "../src/spellcheck.ts";
 
 // Fake speller: only words in this set are "correct".
 const KNOWN = new Set(["Tämä", "on", "hyvä", "teksti", "ja", "EU-maa", "kokouksessa", "Linkki", "Katso", "loppu"]);
@@ -82,6 +85,31 @@ test("cachedSpell: calls the underlying speller once per word", () => {
 // the same createVoikkoSpeller() the browser uses. Skipped when the files are
 // absent.
 const VOIKKO_DIR = new URL("../public/voikko/", import.meta.url);
+
+test("withAllowList: listed words pass in any case, hyphen parts are checked", () => {
+  const base = { spell, suggest: () => [] as string[] };
+  const s = withAllowList(base, ["LEGO", " Ilmo "]);
+  assert.ok(s.spell("LEGO"));
+  assert.ok(s.spell("lego"));
+  assert.ok(s.spell("Lego"));
+  assert.ok(s.spell("ilmo"), "Entries are trimmed");
+  assert.ok(s.spell("LEGO-teksti"), "Listed part plus a known part");
+  assert.ok(!s.spell("Koirra"), "Unlisted typo fails");
+  assert.ok(!s.spell("Koirra-teksti"), "Unlisted part in a hyphenated token fails");
+  assert.deepEqual(s.suggest("x"), []);
+  assert.equal(withAllowList(base, []), base, "Empty list returns the speller unchanged");
+});
+
+test("getSpellAllowWords: reads the association config and ignores bad entries", () => {
+  const g = globalThis as any;
+  g.window = { __ASSOCIATION_CONFIG__: { spellcheck: { allowWords: ["LEGO", 3, "  ", "PDF"] } } };
+  try {
+    assert.deepEqual(getSpellAllowWords(), ["LEGO", "PDF"]);
+  } finally {
+    delete g.window;
+  }
+  assert.deepEqual(getSpellAllowWords(), [], "No window means no allowed words");
+});
 
 test("Voikko integration: inflections and compounds pass, typos fail", async (t) => {
   const needed = ["libvoikko.mjs", "libvoikko.wasm", ...VOIKKO_DICTIONARY_FILES];

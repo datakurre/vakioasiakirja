@@ -276,6 +276,36 @@ export async function createVoikkoSpeller(
   };
 }
 
+/**
+ * Words the association accepts without checking (brand names, acronyms),
+ * read from window.__ASSOCIATION_CONFIG__.spellcheck.allowWords. Non-string and
+ * blank entries are ignored.
+ */
+export function getSpellAllowWords(): string[] {
+  const cfg = typeof window !== "undefined" ? (window as any).__ASSOCIATION_CONFIG__ : undefined;
+  const words: unknown = cfg?.spellcheck?.allowWords;
+  return Array.isArray(words) ? words.filter((w): w is string => typeof w === "string" && w.trim() !== "") : [];
+}
+
+/**
+ * Wrap a speller with an allow-list. A listed word passes whatever its case
+ * ("LEGO", "lego"). A hyphenated token also passes when every part is listed
+ * or accepted by the speller, so "LEGO-palikka" passes with "LEGO" listed.
+ * Suggestions and termination are left to the wrapped speller.
+ */
+export function withAllowList<S extends Speller>(speller: S, words: Iterable<string>): S {
+  const allowed = new Set([...words].map((w) => w.trim().toLowerCase()).filter((w) => w !== ""));
+  if (allowed.size === 0) return speller;
+  const acceptPart = (part: string) => allowed.has(part.toLowerCase()) || speller.spell(part);
+  return {
+    ...speller,
+    spell: (word: string) => {
+      if (allowed.has(word.toLowerCase()) || speller.spell(word)) return true;
+      return word.includes("-") && word.split("-").every(acceptPart);
+    },
+  };
+}
+
 let finnish: Promise<Speller> | undefined;
 
 /**
@@ -287,7 +317,7 @@ let finnish: Promise<Speller> | undefined;
 export function loadFinnish(): Promise<Speller> {
   finnish ??= (async (): Promise<Speller> => {
     const base = new URL(`${import.meta.env.BASE_URL}voikko/`, document.baseURI).href;
-    return createVoikkoSpeller(base);
+    return withAllowList(await createVoikkoSpeller(base), getSpellAllowWords());
   })().catch((e) => {
     finnish = undefined; // allow a retry
     throw e instanceof Error ? e : new Error(String(e));
